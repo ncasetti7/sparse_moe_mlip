@@ -1,0 +1,164 @@
+"""Timing benchmarks for training steps and inference, run at production size by default."""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
+import torch
+from torch import Tensor
+
+from sparse_moe_mlip.model import AtomTransformer, Backend, ModelConfig
+
+PRODUCTION = ModelConfig(d=2048, heads=8, layers=6, experts=8, ffn_mult=4)
+OMOL_4M = 3_960_000
+
+
+@dataclass(frozen=True, slots=True)
+class Timing:
+    """Measured cost of one configuration.
+
+    Attributes:
+        total_params: total parameters
+        active_params: parameters used per atom
+        ms: milliseconds per call
+        molecules: molecules per call
+    """
+
+    total_params: int
+    active_params: int
+    ms: float
+    molecules: int
+
+    @property
+    def gpu_hours_per_4m_epoch(self) -> float:
+        """GPU-hours for one pass over the OMol25 4M split at this per-molecule cost."""
+        return self.ms / self.molecules * OMOL_4M / 3.6e6
+
+
+def synthetic_batch(
+    molecules: int, atoms: int, device: torch.device, seed: int = 0
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build a batch of random organic-like molecules of equal size.
+
+    Args:
+        molecules: molecules in the batch
+        atoms: atoms per molecule
+        device: device of the tensors
+        seed: random seed
+
+    Returns:
+        Atomic numbers, positions, and mask
+
+    Examples:
+        >>> z, pos, mask = synthetic_batch(2, 5, torch.device("cpu"))
+        >>> tuple(pos.shape), bool(mask.all())
+        ((2, 5, 3), True)
+    """
+    g = torch.Generator().manual_seed(seed)
+    elements = torch.tensor([1, 1, 6, 6, 7, 8])
+    z = elements[torch.randint(len(elements), (molecules, atoms), generator=g)]
+    pos = torch.randn(molecules, atoms, 3, generator=g) * atoms ** (1 / 3)
+    return z.to(device), pos.to(device), torch.ones_like(z, dtype=torch.bool).to(device)
+
+
+def _time(fn: Callable[[], object], reps: int, warmup: int, device: torch.device) -> float:
+    sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
+    for _ in range(warmup):
+        fn()
+    sync()
+    start = time.perf_counter()
+    for _ in range(reps):
+        fn()
+    sync()
+    return (time.perf_counter() - start) / reps * 1e3
+
+
+def time_training_step(
+    cfg: ModelConfig,
+    batch: tuple[Tensor, Tensor, Tensor],
+    *,
+    bf16: bool = True,
+    reps: int = 20,
+    warmup: int = 3,
+) -> Timing:
+    """Time a full optimizer step: forward, loss, backward, clipping, and AdamW update.
+
+    Args:
+        cfg: model configuration
+        batch: atomic numbers, positions, and mask on the target device
+        bf16: use bf16 autocast
+        reps: timed steps
+        warmup: untimed steps first
+
+    Returns:
+        Cost per step
+    """
+    z, pos, mask = batch
+    device = pos.device
+    model = AtomTransformer(cfg).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    target = torch.randn_like(pos) * 0.05
+
+    def step() -> None:
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+            energy, forces = model(z, pos, mask)
+        loss = (forces.float() - target).pow(2).mean() + energy.float().pow(2).mean() * 1e-6
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1)
+        opt.step()
+
+    ms = _time(step, reps, warmup, device)
+    total, active = model.parameter_counts()
+    return Timing(total, active, ms, z.shape[0])
+
+
+def time_inference(
+    cfg: ModelConfig,
+    batch: tuple[Tensor, Tensor, Tensor],
+    *,
+    bf16: bool = True,
+    reps: int = 20,
+    warmup: int = 5,
+) -> Timing:
+    """Time a forward pass without gradients (direct forces).
+
+    Args:
+        cfg: model configuration
+        batch: atomic numbers, positions, and mask on the target device
+        bf16: cast the model to bf16
+        reps: timed calls
+        warmup: untimed calls first
+
+    Returns:
+        Cost per call
+    """
+    z, pos, mask = batch
+    model = AtomTransformer(replace(cfg, direct_forces=True)).to(pos.device).eval()
+    if bf16:
+        model = model.to(torch.bfloat16)
+        pos = pos.to(torch.bfloat16)
+
+    def call() -> None:
+        with torch.no_grad():
+            model(z, pos, mask)
+
+    ms = _time(call, reps, warmup, pos.device)
+    total, active = model.parameter_counts()
+    return Timing(total, active, ms, z.shape[0])
+
+
+def dense_equivalent(cfg: ModelConfig) -> ModelConfig:
+    """Return the dense model with the same total parameters as a mixture-of-experts model.
+
+    Args:
+        cfg: mixture-of-experts configuration
+
+    Returns:
+        Dense configuration whose single expert is `experts` times wider
+
+    Examples:
+        >>> dense_equivalent(ModelConfig(experts=8, ffn_mult=4)).ffn_mult
+        32
+    """
+    return replace(cfg, experts=1, ffn_mult=cfg.ffn_mult * cfg.experts, backend=Backend.AUTO)

@@ -2,14 +2,22 @@
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 
+from sparse_moe_mlip.bench.timing import (
+    PRODUCTION,
+    dense_equivalent,
+    synthetic_batch,
+    time_inference,
+    time_training_step,
+)
 from sparse_moe_mlip.data.packed import PackedDataset
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
-from sparse_moe_mlip.model import AtomTransformer
+from sparse_moe_mlip.model import AtomTransformer, Backend
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.config import Precision, RunConfig
 from sparse_moe_mlip.train.trainer import LAST, train
@@ -29,6 +37,30 @@ def _eval(config: Path, weights: Path, split: str) -> dict[str, float]:
     bs = cfg.data.val_batch_size
     batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
     return evaluate(model, batches, device, bf16=cfg.run.precision is Precision.BF16)
+
+
+def _bench(args: argparse.Namespace) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    batch = synthetic_batch(args.molecules, args.atoms, device)
+    for experts in args.experts:
+        cfg = replace(
+            PRODUCTION,
+            d=args.d,
+            experts=experts,
+            backend=Backend(args.backend),
+            direct_forces=not args.conservative,
+        )
+        row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
+        if args.kind == "train":
+            t = time_training_step(cfg, batch, bf16=not args.fp32)
+            row |= {"total": t.total_params, "active": t.active_params, "ms_step": t.ms}
+            row["gpu_h_per_4m_epoch"] = t.gpu_hours_per_4m_epoch
+        else:
+            moe = time_inference(cfg, batch, bf16=not args.fp32)
+            dense = time_inference(dense_equivalent(cfg), batch, bf16=not args.fp32)
+            row |= {"total": moe.total_params, "active": moe.active_params}
+            row |= {"ms_moe": moe.ms, "ms_dense": dense.ms, "speedup": dense.ms / moe.ms}
+        print(json.dumps(row), flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -51,6 +83,15 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("config", type=Path)
     p_eval.add_argument("checkpoint", type=Path)
     p_eval.add_argument("--split", choices=["val", "train"], default="val")
+    p_bench = sub.add_parser("bench", help="time training steps or inference (production size)")
+    p_bench.add_argument("kind", choices=["train", "speedup"])
+    p_bench.add_argument("--d", type=int, default=PRODUCTION.d)
+    p_bench.add_argument("--experts", type=int, nargs="+", default=[PRODUCTION.experts])
+    p_bench.add_argument("--molecules", type=int, default=64)
+    p_bench.add_argument("--atoms", type=int, default=128)
+    p_bench.add_argument("--backend", choices=list(Backend), default=Backend.AUTO)
+    p_bench.add_argument("--conservative", action="store_true")
+    p_bench.add_argument("--fp32", action="store_true")
     args = parser.parse_args(argv)
     match args.command:
         case "train":
@@ -63,6 +104,8 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(0 if done else UNFINISHED)
         case "reference":
             fit_reference(PackedDataset(args.train)).save(args.out)
+        case "bench":
+            _bench(args)
         case "eval":
             print(json.dumps(_eval(args.config, args.checkpoint, args.split), indent=1))
         case _:
