@@ -9,6 +9,10 @@ keywords = []
 authors = [{name = "Nicholas Casetti"}]
 requires-python = ">=3.12"
 
+[project.scripts]
+smm = "sparse_moe_mlip.cli:main"
+smm-convert = "sparse_moe_mlip.data.convert:main"
+
 [tool.pixi.workspace]
 channels = ["conda-forge"]
 platforms = [
@@ -43,22 +47,11 @@ platforms = ["linux-64"]
 torch = { version = "==2.14.1", index = "https://download.pytorch.org/whl/rocm7.2" }
 triton-rocm = { version = "*", index = "https://download.pytorch.org/whl/rocm7.2" }
 
-# One-time conversion of OMol25 .aselmdb shards to the packed format.
-[tool.pixi.feature.convert]
-platforms = ["linux-64"]
-
-[tool.pixi.feature.convert.dependencies]
-ase = "*"
-
-[tool.pixi.feature.convert.pypi-dependencies]
-ase-db-backends = "*"
-
 [tool.pixi.environments]
 default = { features = ["cpu"], solve-group = "cpu" }
 dev = { features = ["cpu", "dev"], solve-group = "cpu" }
 cuda = { features = ["cuda"], solve-group = "cuda" }
 rocm = { features = ["rocm"], solve-group = "rocm" }
-convert = { features = ["cpu", "convert"], solve-group = "convert" }
 
 [tool.pixi.feature.dev.tasks]
 fmt = { cmd="ruff format ." }
@@ -77,6 +70,7 @@ mdlint-check = { cmd="rumdl check ." }
 check = { depends-on = ["fmt-check", "lint-check", "mdfmt-check", "mdlint-check", "types", "test"] }
 
 [tool.pixi.feature.dev.dependencies]
+ase = ">=3.29.0,<4"
 
 [tool.pixi.feature.dev.pypi-dependencies]
 prek = ">=0.5.3"
@@ -85,6 +79,7 @@ pytest-cov = ">=7.1.0"
 ruff = ">=0.16.8"
 rumdl = ">=0.2.77"
 ty = ">=0.0.83"
+ase-db-backends = ">=0.11.0, <0.12"
 
 [tool.ruff]
 extend-exclude = ["*.md"]
