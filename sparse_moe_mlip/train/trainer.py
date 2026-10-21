@@ -284,17 +284,21 @@ class Trainer:
         return p
 
 
-def train(config: Path) -> Progress:
+def train(config: Path, max_hours: float | None = None) -> Progress:
     """Run training for a YAML configuration, as one process of a possibly distributed job.
 
     Args:
         config: YAML configuration file
+        max_hours: walltime budget overriding the configuration's `run.max_hours`
 
     Returns:
         Progress at exit
     """
+    cfg = RunConfig.from_yaml(config)
+    if max_hours is not None:
+        cfg = cfg.model_copy(update={"run": cfg.run.model_copy(update={"max_hours": max_hours})})
     ctx = setup()
     try:
-        return Trainer(RunConfig.from_yaml(config), ctx).fit()
+        return Trainer(cfg, ctx).fit()
     finally:
         teardown()

@@ -1,0 +1,14 @@
+model:
+  d: 2048
+  experts: 8
+  routing: element
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val: ${SMM_DATA}/omol4m/val
+  batch_size: 64
+optim:
+  lr: 5e-5  # placeholder until the d2048 learning-rate pilot
+  epochs: 100
+  schedule: cosine
+run:
+  out_dir: ${SMM_RUNS}/d2048_element_k8

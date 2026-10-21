@@ -60,3 +60,15 @@ def load(path: Path, model: nn.Module, opt: torch.optim.Optimizer | None = None)
     if opt is not None:
         opt.load_state_dict(state["opt"])
     return Progress(**state["progress"])
+
+
+def read_progress(path: Path) -> Progress:
+    """Read only the training progress from a checkpoint.
+
+    Args:
+        path: checkpoint file
+
+    Returns:
+        Saved training progress
+    """
+    return Progress(**torch.load(path, map_location="cpu", weights_only=True)["progress"])

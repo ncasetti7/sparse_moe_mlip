@@ -1,5 +1,6 @@
 """Run configuration loaded from YAML."""
 
+import os
 from enum import StrEnum
 from pathlib import Path
 from typing import Self
@@ -100,7 +101,7 @@ class RunConfig(_Strict):
 
     @classmethod
     def from_yaml(cls, path: Path) -> Self:
-        """Load and validate a YAML configuration file.
+        """Load and validate a YAML configuration file, expanding `$VAR` environment variables.
 
         Args:
             path: YAML file
@@ -108,7 +109,7 @@ class RunConfig(_Strict):
         Returns:
             Validated configuration
         """
-        return cls.model_validate(yaml.safe_load(path.read_text()))
+        return cls.model_validate(yaml.safe_load(os.path.expandvars(path.read_text())))
 
     def to_yaml(self, path: Path) -> None:
         """Write the configuration as YAML.

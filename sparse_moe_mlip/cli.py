@@ -10,18 +10,22 @@ from sparse_moe_mlip.data.packed import PackedDataset
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
+from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.config import Precision, RunConfig
-from sparse_moe_mlip.train.trainer import train
+from sparse_moe_mlip.train.trainer import LAST, train
+
+# Exit code of `smm status` while a run is unfinished, so job scripts can resubmit.
+UNFINISHED = 3
 
 
-def _eval(config: Path, checkpoint: Path, split: str) -> dict[str, float]:
+def _eval(config: Path, weights: Path, split: str) -> dict[str, float]:
     cfg = RunConfig.from_yaml(config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ds = PackedDataset(cfg.data.val if split == "val" else cfg.data.train)
     ref_path = cfg.data.reference or cfg.run.out_dir / "reference.json"
     offset = EnergyReference.load(ref_path).baseline(ds)
     model = AtomTransformer(cfg.model.build()).to(device)
-    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True)["model"])
+    model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True)["model"])
     bs = cfg.data.val_batch_size
     batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
     return evaluate(model, batches, device, bf16=cfg.run.precision is Precision.BF16)
@@ -37,6 +41,9 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     p_train = sub.add_parser("train", help="train (or resume) a run from a YAML config")
     p_train.add_argument("config", type=Path)
+    p_train.add_argument("--max-hours", type=float, help="stop and checkpoint after this long")
+    p_status = sub.add_parser("status", help=f"exit {UNFINISHED} if a run is unfinished")
+    p_status.add_argument("run", type=Path, help="run directory or its YAML config")
     p_ref = sub.add_parser("reference", help="fit charge/spin-aware reference energies")
     p_ref.add_argument("train", type=Path, help="packed training dataset")
     p_ref.add_argument("out", type=Path, help="output JSON")
@@ -47,7 +54,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     match args.command:
         case "train":
-            train(args.config)
+            train(args.config, max_hours=args.max_hours)
+        case "status":
+            run_dir = RunConfig.from_yaml(args.run).run.out_dir if args.run.is_file() else args.run
+            last = run_dir / LAST
+            done = last.exists() and checkpoint.read_progress(last).done
+            print("done" if done else "unfinished")
+            raise SystemExit(0 if done else UNFINISHED)
         case "reference":
             fit_reference(PackedDataset(args.train)).save(args.out)
         case "eval":
