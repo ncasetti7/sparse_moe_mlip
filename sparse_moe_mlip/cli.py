@@ -1,0 +1,56 @@
+"""Command-line interface: `smm train`, `smm reference`, and `smm eval`."""
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from sparse_moe_mlip.data.packed import PackedDataset
+from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
+from sparse_moe_mlip.eval.metrics import evaluate
+from sparse_moe_mlip.model import AtomTransformer
+from sparse_moe_mlip.train.config import Precision, RunConfig
+from sparse_moe_mlip.train.trainer import train
+
+
+def _eval(config: Path, checkpoint: Path, split: str) -> dict[str, float]:
+    cfg = RunConfig.from_yaml(config)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ds = PackedDataset(cfg.data.val if split == "val" else cfg.data.train)
+    ref_path = cfg.data.reference or cfg.run.out_dir / "reference.json"
+    offset = EnergyReference.load(ref_path).baseline(ds)
+    model = AtomTransformer(cfg.model.build()).to(device)
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True)["model"])
+    bs = cfg.data.val_batch_size
+    batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
+    return evaluate(model, batches, device, bf16=cfg.run.precision is Precision.BF16)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Parse arguments and run the requested command.
+
+    Args:
+        argv: command-line arguments (defaults to `sys.argv`)
+    """
+    parser = argparse.ArgumentParser(prog="smm", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_train = sub.add_parser("train", help="train (or resume) a run from a YAML config")
+    p_train.add_argument("config", type=Path)
+    p_ref = sub.add_parser("reference", help="fit charge/spin-aware reference energies")
+    p_ref.add_argument("train", type=Path, help="packed training dataset")
+    p_ref.add_argument("out", type=Path, help="output JSON")
+    p_eval = sub.add_parser("eval", help="evaluate a checkpoint")
+    p_eval.add_argument("config", type=Path)
+    p_eval.add_argument("checkpoint", type=Path)
+    p_eval.add_argument("--split", choices=["val", "train"], default="val")
+    args = parser.parse_args(argv)
+    match args.command:
+        case "train":
+            train(args.config)
+        case "reference":
+            fit_reference(PackedDataset(args.train)).save(args.out)
+        case "eval":
+            print(json.dumps(_eval(args.config, args.checkpoint, args.split), indent=1))
+        case _:
+            parser.error(f"unknown command {args.command}")
