@@ -9,14 +9,13 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
-from ase.db import connect
-from ase.db.core import Database
+from ase_db_backends.aselmdb import LMDBDatabase
 
 from sparse_moe_mlip.data.packed import Structure, write_packed
 
 
-def _connect(shard: Path) -> Database:
-    return connect(str(shard), readonly=True, use_lock_file=False)
+def _open(shard: Path) -> LMDBDatabase:
+    return LMDBDatabase(shard, readonly=True, use_lock_file=False)
 
 
 def read_shard(shard: Path, rows: Sequence[int] | None = None) -> Iterator[Structure]:
@@ -32,10 +31,9 @@ def read_shard(shard: Path, rows: Sequence[int] | None = None) -> Iterator[Struc
     Yields:
         Molecules in the requested order
     """
-    db = _connect(shard)
-    ids = [row.id for row in db.select()]
-    for pos in range(len(ids)) if rows is None else rows:
-        row = db.get(id=ids[pos])
+    db = _open(shard)
+    for pos in range(len(db.ids)) if rows is None else rows:
+        row = db.get(id=db.ids[pos])
         atoms = row.toatoms()
         data = row.data if isinstance(row.data, dict) else {}
         yield Structure(
@@ -75,7 +73,7 @@ def convert_selection(shards: Sequence[Path], selection: np.ndarray, out: Path) 
     Returns:
         Number of molecules written
     """
-    sizes = [len(list(_connect(s).select())) for s in shards]
+    sizes = [_open(s).count() for s in shards]
     bounds = np.concatenate([[0], np.cumsum(sizes)])
     shard_of = np.searchsorted(bounds, selection, side="right") - 1
     by_position: dict[int, Structure] = {}
