@@ -11,19 +11,58 @@ requires-python = ">=3.12"
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-platforms = ["linux-64", "osx-arm64"]
+platforms = [
+    "linux-64",
+    { name = "osx-arm64-14", platform = "osx-arm64", macos = "14.0" },
+    { name = "linux-64-cuda", platform = "linux-64", cuda = "13" },
+]
 
 [tool.pixi.dependencies]
+python = "3.12.*"
 numpy = "*"
 pyyaml = "*"
-pydantic = "*"
+pydantic = ">=2"
+tensorboard = "*"
 
 [tool.pixi.pypi-dependencies]
 sparse_moe_mlip = { path = ".", editable = true }
 
+# One PyTorch build per environment: CPU (laptop, tests, CI), CUDA (Engaging), ROCm (AMD cluster).
+[tool.pixi.feature.cpu]
+platforms = ["linux-64", "osx-arm64-14"]
+
+[tool.pixi.feature.cpu.pypi-dependencies]
+torch = { version = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" }
+
+[tool.pixi.feature.cuda]
+platforms = ["linux-64-cuda"]
+
+[tool.pixi.feature.cuda.pypi-dependencies]
+torch = { version = "==2.14.1", index = "https://download.pytorch.org/whl/cu130" }
+
+[tool.pixi.feature.rocm]
+platforms = ["linux-64"]
+
+[tool.pixi.feature.rocm.pypi-dependencies]
+torch = { version = "==2.14.1", index = "https://download.pytorch.org/whl/rocm7.2" }
+triton-rocm = { version = "*", index = "https://download.pytorch.org/whl/rocm7.2" }
+
+# One-time conversion of OMol25 .aselmdb shards to the packed format.
+[tool.pixi.feature.convert]
+platforms = ["linux-64"]
+
+[tool.pixi.feature.convert.dependencies]
+ase = "*"
+
+[tool.pixi.feature.convert.pypi-dependencies]
+ase-db-backends = "*"
+
 [tool.pixi.environments]
-default = { solve-group = "default" }
-dev = { features = ["dev"], solve-group = "default"}
+default = { features = ["cpu"], solve-group = "cpu" }
+dev = { features = ["cpu", "dev"], solve-group = "cpu" }
+cuda = { features = ["cuda"], solve-group = "cuda" }
+rocm = { features = ["rocm"], solve-group = "rocm" }
+convert = { features = ["cpu", "convert"], solve-group = "convert" }
 
 [tool.pixi.feature.dev.tasks]
 fmt = { cmd="ruff format ." }
