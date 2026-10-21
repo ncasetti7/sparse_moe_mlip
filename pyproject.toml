@@ -1,0 +1,124 @@
+[project]
+name = "sparse_moe_mlip"
+description = "Sparse MoE MLIP"
+license = "MIT"
+license-files = ["LICENSE"]
+version = "0.0.1"
+readme = "README.md"
+keywords = []
+authors = [{name = "Nicholas Casetti"}]
+requires-python = ">=3.12"
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64"]
+
+[tool.pixi.dependencies]
+numpy = "*"
+pyyaml = "*"
+pydantic = "*"
+
+[tool.pixi.pypi-dependencies]
+sparse_moe_mlip = { path = ".", editable = true }
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default"}
+
+[tool.pixi.feature.dev.tasks]
+fmt = { cmd="ruff format ." }
+lint = { cmd="ruff check . --fix" }
+mdfmt = { cmd="rumdl fmt ." }
+mdlint = { cmd="rumdl check . --fix" }
+types = { cmd="ty check" }
+test = { cmd="pytest" }
+all = { depends-on = ["fmt", "lint", "mdfmt", "mdlint", "types", "test"] }
+
+# Non-mutating variants for CI
+fmt-check = { cmd="ruff format . --check --diff" }
+lint-check = { cmd="ruff check ." }
+mdfmt-check = { cmd="rumdl fmt . --check --diff" }
+mdlint-check = { cmd="rumdl check ." }
+check = { depends-on = ["fmt-check", "lint-check", "mdfmt-check", "mdlint-check", "types", "test"] }
+
+[tool.pixi.feature.dev.dependencies]
+
+[tool.pixi.feature.dev.pypi-dependencies]
+prek = ">=0.5.3"
+pytest = ">=9.1.1"
+pytest-cov = ">=7.1.0"
+ruff = ">=0.16.8"
+rumdl = ">=0.2.77"
+ty = ">=0.0.83"
+
+[tool.ruff]
+extend-exclude = ["*.md"]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "B",  # bugbear
+    "D",  # pydocstyle
+    "E",  # pycodestyle errors
+    "F",  # pyflakes
+    "I",  # isort
+    "N",  # pep8-naming conventions
+    "W",  # pycodestyle warnings
+    "C4", # comprehensions
+    "PL", # pylint
+    "PT", # flake8-pytest-style
+    "PIE", # misc lints
+    "PYI", # flake8-pyi
+    "TID", # tidy imports
+    "TC", # type-checking imports
+    "RUF", # Ruff-specific rules
+    "RSE", # flake8-raise
+    "ICN001", # unconventional-import-alias
+]
+ignore = [
+    "RUF001",  # Ambiguous unicode character in string
+    "RUF002",  # Ambiguous unicode character in docstring
+    "N806", # Non-lowercase variable in function
+    "PLR0911", # Too many returns
+    "PLR0912", # Too many branches
+    "PLR0913", # Too many arguments to function call
+    "PLR0914", # Too many locals
+    "PLR0915", # Too many statements
+    "PLR1702", # Too many nested-blocks
+    "PT013",   # Incorrect import of pytest
+    "PLR2004", # Magic value used in comparison
+]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401", "F403"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "sparse_moe_mlip"]
+addopts = "--doctest-modules --durations=5 -m 'not regression'"
+doctest_optionflags = "NORMALIZE_WHITESPACE"
+markers = [
+    "regression: tests to make sure bugs stay closed",
+]
+
+[tool.coverage.run]
+source = ["sparse_moe_mlip"]
+omit = ["sparse_moe_mlip/__main__.py"]
+
+[tool.coverage.report]
+exclude_lines = [
+    'pragma: no cover',
+    'def __repr__',
+    'if self\.debug',
+    'raise AssertionError',
+    'raise NotImplementedError',
+    'if 0:',
+    'if __name__ == .__main__.:',
+    '^\s*\.\.\.',
+]
+
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
