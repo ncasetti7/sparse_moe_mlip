@@ -54,7 +54,7 @@ def resolve_backend(backend: Backend, x: Tensor) -> Backend:
         >>> resolve_backend(Backend.AUTO, torch.zeros(2, 3))
         <Backend.LOOP: 'loop'>
     """
-    if backend is Backend.AUTO:
+    if backend == Backend.AUTO:
         return Backend.GROUPED if grouped_supported(x) else Backend.LOOP
     return backend
 

@@ -36,7 +36,7 @@ def _eval(config: Path, weights: Path, split: str) -> dict[str, float]:
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True)["model"])
     bs = cfg.data.val_batch_size
     batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
-    return evaluate(model, batches, device, bf16=cfg.run.precision is Precision.BF16)
+    return evaluate(model, batches, device, bf16=cfg.run.precision == Precision.BF16)
 
 
 def _bench(args: argparse.Namespace) -> None:

@@ -136,7 +136,7 @@ class Trainer:
         self.batches_per_epoch = len(self.train_ds) // (cfg.data.batch_size * ctx.world)
         self.total_steps = cfg.optim.epochs * self.batches_per_epoch
         self.warmup_steps = math.ceil(cfg.optim.warmup_epochs * self.batches_per_epoch)
-        self.bf16 = cfg.run.precision is Precision.BF16
+        self.bf16 = cfg.run.precision == Precision.BF16
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
 
     def _reference(self) -> EnergyReference:

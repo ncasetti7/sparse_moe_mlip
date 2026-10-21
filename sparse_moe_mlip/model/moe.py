@@ -80,16 +80,16 @@ class ExpertFFN(nn.Module):
         """
         super().__init__()
         self.num_experts = num_experts
-        self.routing = routing
+        self.routing = Routing(routing)
         self.bias_rate = bias_rate
         self.load_decay = load_decay
-        self.backend = backend
+        self.backend = Backend(backend)
         self.W1 = nn.Parameter(torch.randn(num_experts, d, d_ff) * d**-0.5)
         self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
         self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
         self.b2 = nn.Parameter(torch.zeros(num_experts, d))
         self.register_buffer("z2e", element_to_expert(num_elements, num_experts))
-        if routing is Routing.LOSS_FREE:
+        if self.routing == Routing.LOSS_FREE:
             self.gate = nn.Linear(d, num_experts)
             self.register_buffer("ebias", torch.zeros(num_experts))
             self.register_buffer("load_ema", torch.full((num_experts,), 1 / num_experts))
@@ -105,7 +105,7 @@ class ExpertFFN(nn.Module):
             Expert index per token and, for loss-free routing, the gate probability of the
             chosen expert (otherwise None)
         """
-        if self.routing is Routing.ELEMENT or self.num_experts == 1:
+        if self.routing == Routing.ELEMENT or self.num_experts == 1:
             return self.z2e[z], None
         scores = self.gate(x)
         chosen = (scores + self.ebias).argmax(dim=-1)
