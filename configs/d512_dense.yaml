@@ -1,0 +1,13 @@
+model:
+  d: 512
+  experts: 1
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val: ${SMM_DATA}/omol4m/val
+  batch_size: 64
+optim:
+  lr: 1e-4
+  epochs: 100
+  schedule: cosine
+run:
+  out_dir: ${SMM_RUNS}/d512_dense

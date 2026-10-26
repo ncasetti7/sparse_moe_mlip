@@ -1,0 +1,18 @@
+model:
+  d: 512
+  experts: 8
+  routing: element
+  direct_forces: false
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val: ${SMM_DATA}/omol4m/val
+  reference: ${SMM_RUNS}/d512_element_k8/reference.json
+  batch_size: 64
+optim:
+  lr: 3e-5
+  epochs: 20
+  warmup_epochs: 0.5
+  schedule: cosine
+run:
+  out_dir: ${SMM_RUNS}/d512_element_k8_conservative
+  init_from: ${SMM_RUNS}/d512_element_k8/best.pt

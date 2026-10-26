@@ -8,6 +8,59 @@
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/ncasetti7/sparse_moe_mlip/test.yml?branch=master&logo=github-actions)](https://github.com/ncasetti7/sparse_moe_mlip/actions)
 [![Codecov](https://img.shields.io/codecov/c/github/ncasetti7/sparse_moe_mlip/master)](https://codecov.io/gh/ncasetti7/sparse_moe_mlip/branch/master)
 
+Graph-free transformer machine-learned interatomic potential (MLIP) whose per-atom feed-forward
+layers are a sparse mixture of experts: each atom is evaluated by a single expert, so total
+parameters grow with the number of experts while the cost per atom stays that of one expert.
+
+## Environments
+
+| Environment | PyTorch | Use |
+|---|---|---|
+| `default` | CPU | running on CPU |
+| `dev` | CPU | tests, linting, type checking, converting OMol25 shards |
+| `cuda` | CUDA 13.0 | NVIDIA GPUs (MIT Engaging) |
+| `rocm` | ROCm 7.2 | AMD GPUs (AMD HPC Fund cluster) |
+
+```sh
+pixi install -e dev      # or -e cuda / -e rocm on a GPU cluster
+pixi run test
+```
+
+## Data
+
+Training reads a packed dataset: flat per-atom arrays (atomic numbers, positions, forces) and
+per-molecule arrays (energy, charge, spin) with offsets, memory-mapped at load time. Convert
+OMol25 `.aselmdb` shards once:
+
+```sh
+pixi run -e dev smm-convert /path/to/shards /path/to/packed/train
+pixi run -e dev smm-convert /path/to/shards /path/to/packed/val --selection val_indices.npy
+```
+
+## Training
+
+Each run is one YAML file in [configs](configs). Paths may use `${SMM_DATA}` and `${SMM_RUNS}`.
+
+```sh
+export SMM_DATA=/path/to/packed SMM_RUNS=/path/to/runs
+pixi run -e cuda smm train configs/d512_element_k8.yaml                   # one GPU
+pixi run -e cuda torchrun --standalone --nproc-per-node=2 \
+    -m sparse_moe_mlip train configs/d2048_element_k8.yaml                 # several GPUs
+pixi run -e cuda smm eval configs/d512_element_k8.yaml $SMM_RUNS/d512_element_k8/best.pt
+```
+
+Runs write `config.yaml`, `reference.json`, `metrics.csv`, TensorBoard logs, `last.pt` and
+`best.pt` to their output directory, and resume from `last.pt` when restarted.
+
+On a Slurm cluster, submit through [scripts/slurm/submit.sh](scripts/slurm/submit.sh). The job
+trains until shortly before its walltime limit, checkpoints, and resubmits itself until the run
+finishes:
+
+```sh
+scripts/slurm/submit.sh engaging configs/d512_element_k8.yaml
+scripts/slurm/submit.sh amd configs/d2048_element_k8.yaml
+```
+
 ## Credits
 
 This package was created with [Cookiecutter](https://github.com/audreyr/cookiecutter) and the [jevandezande/pixi-cookiecutter](https://github.com/jevandezande/pixi-cookiecutter) project template.

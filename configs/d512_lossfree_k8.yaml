@@ -1,0 +1,14 @@
+model:
+  d: 512
+  experts: 8
+  routing: loss_free
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val: ${SMM_DATA}/omol4m/val
+  batch_size: 64
+optim:
+  lr: 3e-4
+  epochs: 100
+  schedule: cosine
+run:
+  out_dir: ${SMM_RUNS}/d512_lossfree_k8

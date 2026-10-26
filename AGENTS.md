@@ -23,7 +23,8 @@ This project uses Claude Skills. Use the `skill` tool to load `write-code`, `wri
 
 ## Repository overview
 
-Purpose: TODO: read from README.md and confirm with the user
+Purpose: train and benchmark graph-free transformer MLIPs with sparse per-atom mixture-of-experts
+feed-forward layers (see README.md)
 
 Structure:
 
@@ -31,7 +32,8 @@ Structure:
 - `tests/` - test suite
 - `.github/workflows/` - CI/CD (test)
 - `.claude/skills/` - coding conventions
-- TODO: list other important folders
+- `configs/` - one YAML file per training run
+- `scripts/slurm/` - self-resubmitting job scripts for MIT Engaging and the AMD HPC Fund cluster
 
 Python Version: >=3.12
 
