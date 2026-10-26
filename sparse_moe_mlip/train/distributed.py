@@ -46,7 +46,10 @@ def setup() -> Context:
     else:
         device = torch.device("cpu")
     if world > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        if device.type == "cuda":
+            dist.init_process_group("nccl", device_id=device)
+        else:
+            dist.init_process_group("gloo")
     return Context(rank=rank, world=world, local_rank=local_rank, device=device)
 
 

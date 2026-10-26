@@ -16,10 +16,11 @@ class Backend(StrEnum):
 
 
 def grouped_supported(x: Tensor) -> bool:
-    """Report whether a fast grouped matrix multiply is available for `x`.
+    """Report whether grouped matrix multiply should be used for `x`.
 
-    Only NVIDIA Hopper GPUs in bf16 are fast; ROCm builds fall back to one matrix multiply per
-    expert with a host synchronization, which is no better than `Backend.LOOP`.
+    Only NVIDIA Hopper inference in bf16 benefits. With gradients enabled the per-expert loop is
+    faster (PyTorch 2.14 on H100), and ROCm builds fall back to one matrix multiply per expert
+    with a host synchronization, which is no better than `Backend.LOOP`.
 
     Args:
         x: token activations
@@ -33,6 +34,7 @@ def grouped_supported(x: Tensor) -> bool:
     """
     return (
         x.is_cuda
+        and not torch.is_grad_enabled()
         and torch.version.hip is None
         and hasattr(torch, "_grouped_mm")
         and x.dtype == torch.bfloat16
