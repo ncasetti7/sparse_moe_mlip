@@ -1,10 +1,12 @@
 """Graph-free transformer MLIP with a per-atom mixture-of-experts feed-forward layer."""
 
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
 import torch
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
 from sparse_moe_mlip.model.dispatch import Backend
@@ -175,7 +177,10 @@ class AtomTransformer(nn.Module):
             m = mask[..., None].to(x.dtype)
             energy = (self.energy_head(self.enorm(x)) * m).sum((1, 2))
             return energy, self.force_head(x) * m
-        with torch.enable_grad():
+        # Training differentiates the forces, and only the math attention kernel has a double
+        # backward.
+        attention = sdpa_kernel(SDPBackend.MATH) if self.training else nullcontext()
+        with torch.enable_grad(), attention:
             if not pos.requires_grad:
                 pos = pos.detach().requires_grad_(True)
             x = self._features(z, pos, mask, charge, spin)
