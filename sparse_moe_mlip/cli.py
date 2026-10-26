@@ -17,7 +17,7 @@ from sparse_moe_mlip.bench.timing import (
 from sparse_moe_mlip.data.packed import PackedDataset
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
-from sparse_moe_mlip.model import AtomTransformer, Backend
+from sparse_moe_mlip.model import AtomTransformer
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.config import Precision, RunConfig
 from sparse_moe_mlip.train.trainer import LAST, train
@@ -47,7 +47,6 @@ def _bench(args: argparse.Namespace) -> None:
             PRODUCTION,
             d=args.d,
             experts=experts,
-            backend=Backend(args.backend),
             direct_forces=not args.conservative,
         )
         row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
@@ -89,7 +88,6 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--experts", type=int, nargs="+", default=[PRODUCTION.experts])
     p_bench.add_argument("--molecules", type=int, default=64)
     p_bench.add_argument("--atoms", type=int, default=128)
-    p_bench.add_argument("--backend", choices=list(Backend), default=Backend.AUTO)
     p_bench.add_argument("--conservative", action="store_true")
     p_bench.add_argument("--fp32", action="store_true")
     args = parser.parse_args(argv)

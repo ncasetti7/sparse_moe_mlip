@@ -9,7 +9,6 @@ from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
-from sparse_moe_mlip.model.dispatch import Backend
 from sparse_moe_mlip.model.moe import ExpertFFN, Routing
 
 MAX_ABS_CHARGE = 10
@@ -31,7 +30,6 @@ class ModelConfig:
         num_elements: size of the atomic-number vocabulary
         charge_spin: add molecular charge and spin embeddings to every atom
         direct_forces: predict forces with a head instead of differentiating the energy
-        backend: expert evaluation backend
     """
 
     d: int = 512
@@ -43,7 +41,6 @@ class ModelConfig:
     num_elements: int = 100
     charge_spin: bool = True
     direct_forces: bool = True
-    backend: Backend = Backend.AUTO
 
     def to_dict(self) -> dict[str, int | str | bool]:
         """Return a serializable copy of the configuration.
@@ -75,7 +72,6 @@ class Block(nn.Module):
             cfg.experts,
             routing=cfg.routing,
             num_elements=cfg.num_elements,
-            backend=cfg.backend,
         )
 
     def forward(self, x: Tensor, key_mask: Tensor, z: Tensor) -> Tensor:  # ty: ignore[invalid-mutable-override]

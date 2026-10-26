@@ -43,3 +43,7 @@ Thumbs.db
 
 # Agents
 /.claude/settings.local.json
+
+# pixi environment symlinked to another filesystem, and job logs
+.pixi
+logs/

@@ -6,7 +6,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn.functional import softmax
 
-from sparse_moe_mlip.model.dispatch import Backend, expert_ffn
+from sparse_moe_mlip.model.dispatch import expert_ffn
 
 # Most common OMol25 elements, assigned to experts round-robin; all others use expert 0.
 COMMON_ELEMENTS = (1, 6, 7, 8, 9, 16, 15, 17, 5, 35)
@@ -64,7 +64,6 @@ class ExpertFFN(nn.Module):
         num_elements: int = 100,
         bias_rate: float = 1e-3,
         load_decay: float = 0.98,
-        backend: Backend = Backend.AUTO,
     ) -> None:
         """Initialize expert weights and the router.
 
@@ -76,14 +75,12 @@ class ExpertFFN(nn.Module):
             num_elements: size of the atomic-number vocabulary
             bias_rate: step size of the loss-free balancing bias
             load_decay: decay of the running expert-load average
-            backend: expert evaluation backend
         """
         super().__init__()
         self.num_experts = num_experts
         self.routing = Routing(routing)
         self.bias_rate = bias_rate
         self.load_decay = load_decay
-        self.backend = Backend(backend)
         self.W1 = nn.Parameter(torch.randn(num_experts, d, d_ff) * d**-0.5)
         self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
         self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
@@ -132,7 +129,5 @@ class ExpertFFN(nn.Module):
             Expert outputs, shape (tokens, d)
         """
         chosen, prob = self.assign(x, z)
-        out = expert_ffn(
-            x, chosen, w1=self.W1, b1=self.b1, w2=self.W2, b2=self.b2, backend=self.backend
-        )
+        out = expert_ffn(x, chosen, w1=self.W1, b1=self.b1, w2=self.W2, b2=self.b2)
         return out if prob is None else out * prob.to(out.dtype)
