@@ -4,8 +4,10 @@ model:
   routing: loss_free
 data:
   train: ${SMM_DATA}/omol4m/train
-  val: ${SMM_DATA}/omol4m/val
-  batch_size: 64
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  global_batch_size: 2048
+  micro_batch_size: 64
 optim:
   lr: 3e-4
   epochs: 100

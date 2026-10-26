@@ -62,6 +62,7 @@ class Batch:
         charge: total charges, shape (batch,)
         spin: spin multiplicities, shape (batch,)
         natoms: atoms per molecule, shape (batch,)
+        source: source-subset code per molecule (see `PackedDataset.sources`), shape (batch,)
     """
 
     z: Tensor
@@ -72,6 +73,7 @@ class Batch:
     charge: Tensor
     spin: Tensor
     natoms: Tensor
+    source: Tensor
 
     def to(self, device: torch.device | str) -> Self:
         """Move every tensor to `device`.
@@ -261,6 +263,7 @@ class PackedDataset:
             charge=torch.from_numpy(np.asarray(self._arrays["charge"][idx], dtype=np.int64)),
             spin=torch.from_numpy(np.asarray(self._arrays["spin"][idx], dtype=np.int64)),
             natoms=torch.from_numpy(natoms.astype(np.float32)),
+            source=torch.from_numpy(np.asarray(self._arrays["source"][idx], dtype=np.int64)),
         )
 
 

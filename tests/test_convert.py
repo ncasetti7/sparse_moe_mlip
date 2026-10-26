@@ -22,7 +22,12 @@ def _write_shard(path: Path, sizes: list[int], first_energy: float) -> None:
             atoms.calc = SinglePointCalculator(
                 atoms, energy=first_energy + k, forces=RNG.normal(size=(n, 3))
             )
-            db.write(atoms, data={"charge": k - 1, "spin": 1 + k % 2})
+            data = {
+                "charge": k - 1,
+                "spin": 1 + k % 2,
+                "data_id": ["biomolecules", "metal_complexes"][k % 2],
+            }
+            db.write(atoms, data=data)
 
 
 @fixture
@@ -35,13 +40,15 @@ def shards(tmp_path: Path) -> list[Path]:
 
 
 def test_convert_keeps_shard_order_and_labels(shards: list[Path], tmp_path: Path) -> None:
-    """Converting whole shards keeps their order, energies, charges, and spins."""
+    """Converting whole shards keeps their order, energies, charges, spins, and sources."""
     n = convert_shards(shards, tmp_path / "packed")
     ds = PackedDataset(tmp_path / "packed")
     assert n == len(ds) == 5
     assert [ds[i].energy for i in range(5)] == approx([0, 1, 2, 100, 101])
     assert [ds[i].charge for i in range(5)] == [-1, 0, 1, -1, 0]
     assert [ds[i].spin for i in range(5)] == [1, 2, 1, 1, 2]
+    bio, metal = "biomolecules", "metal_complexes"
+    assert [ds[i].source for i in range(5)] == [bio, metal, bio, bio, metal]
     assert_array_equal(ds.natoms, [3, 4, 2, 5, 3])
 
 

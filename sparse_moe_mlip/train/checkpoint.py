@@ -13,7 +13,7 @@ class Progress:
 
     Attributes:
         epoch: current epoch
-        batch_in_epoch: batches already taken in the current epoch
+        step_in_epoch: optimizer steps already taken in the current epoch
         step: optimizer steps taken
         best_val: best validation force MAE so far
         best_epoch: epoch of the best validation force MAE
@@ -21,7 +21,7 @@ class Progress:
     """
 
     epoch: int = 0
-    batch_in_epoch: int = 0
+    step_in_epoch: int = 0
     step: int = 0
     best_val: float = float("inf")
     best_epoch: int = -1
