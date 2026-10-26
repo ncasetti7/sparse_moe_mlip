@@ -16,8 +16,14 @@ ATOM_FIELDS = {
     "positions": ("float32", (3,)),
     "forces": ("float32", (3,)),
 }
-MOL_FIELDS = {"energy": ("float64", ()), "charge": ("int8", ()), "spin": ("int8", ())}
+MOL_FIELDS = {
+    "energy": ("float64", ()),
+    "charge": ("int8", ()),
+    "spin": ("int8", ()),
+    "source": ("uint16", ()),
+}
 META_FILE = "meta.json"
+UNKNOWN_SOURCE = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +37,7 @@ class Structure:
         energy: reference total energy in eV
         charge: total charge
         spin: spin multiplicity
+        source: dataset subset the molecule comes from (OMol25 `data_id`)
     """
 
     numbers: np.ndarray
@@ -39,6 +46,7 @@ class Structure:
     energy: float
     charge: int
     spin: int
+    source: str = UNKNOWN_SOURCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +100,7 @@ class PackedWriter:
             name: (path / f"{name}.bin").open("wb") for name in (*ATOM_FIELDS, *MOL_FIELDS)
         }
         self._natoms: list[int] = []
+        self._sources: dict[str, int] = {}
 
     def add(self, s: Structure) -> None:
         """Append one molecule.
@@ -101,8 +110,10 @@ class PackedWriter:
         """
         for name, (dtype, _) in ATOM_FIELDS.items():
             self._files[name].write(np.ascontiguousarray(getattr(s, name), dtype=dtype).tobytes())
+        code = self._sources.setdefault(s.source, len(self._sources))
+        values = {"energy": s.energy, "charge": s.charge, "spin": s.spin, "source": code}
         for name, (dtype, _) in MOL_FIELDS.items():
-            self._files[name].write(np.asarray(getattr(s, name), dtype=dtype).tobytes())
+            self._files[name].write(np.asarray(values[name], dtype=dtype).tobytes())
         self._natoms.append(len(s.numbers))
 
     @property
@@ -116,7 +127,11 @@ class PackedWriter:
             f.close()
         offsets = np.concatenate([[0], np.cumsum(self._natoms, dtype=np.int64)])
         np.save(self.path / "offsets.npy", offsets)
-        meta = {"molecules": len(self._natoms), "atoms": int(offsets[-1])}
+        meta = {
+            "molecules": len(self._natoms),
+            "atoms": int(offsets[-1]),
+            "sources": list(self._sources),
+        }
         (self.path / META_FILE).write_text(json.dumps(meta, indent=1))
 
     def __enter__(self) -> Self:
@@ -161,11 +176,15 @@ class PackedDataset:
         self.path = path
         self.offsets = np.load(path / "offsets.npy")
         n_atoms, n_mols = meta["atoms"], meta["molecules"]
-        self._arrays = {
+        self.sources: list[str] = meta.get("sources", [UNKNOWN_SOURCE])
+        self._arrays: dict[str, np.ndarray] = {
             name: np.memmap(path / f"{name}.bin", dtype=dtype, mode="r", shape=(n, *trail))
             for fields, n in ((ATOM_FIELDS, n_atoms), (MOL_FIELDS, n_mols))
             for name, (dtype, trail) in fields.items()
+            if (path / f"{name}.bin").exists()
         }
+        if "source" not in self._arrays:
+            self._arrays["source"] = np.zeros(n_mols, dtype=np.uint16)
 
     def __len__(self) -> int:
         """Return the number of molecules."""
@@ -205,6 +224,7 @@ class PackedDataset:
             energy=float(a["energy"][i]),
             charge=int(a["charge"][i]),
             spin=int(a["spin"][i]),
+            source=self.sources[int(a["source"][i])],
         )
 
     def batch(self, indices: Iterable[int], energy_offset: np.ndarray | None = None) -> Batch:
@@ -245,12 +265,23 @@ class PackedDataset:
 
 
 def epoch_batches(
-    n: int, batch_size: int, *, epoch: int, seed: int = 0, rank: int = 0, world: int = 1
+    n: int,
+    batch_size: int,
+    *,
+    epoch: int,
+    seed: int = 0,
+    rank: int = 0,
+    world: int = 1,
+    sizes: np.ndarray | None = None,
+    bucket: int = 32,
 ) -> Iterator[np.ndarray]:
     """Yield shuffled molecule-index batches for one epoch, split across ranks.
 
     Every rank draws the same permutation and takes an equal number of whole batches, so
-    distributed ranks never wait on each other at the end of an epoch.
+    distributed ranks never wait on each other at the end of an epoch. With `sizes`, molecules
+    are sorted by size within chunks of `bucket` steps and the steps are shuffled, so each batch
+    holds molecules of similar size and little compute is spent on padding; a step's molecules
+    are split across ranks, so ranks also get similar-sized work.
 
     Args:
         n: number of molecules
@@ -259,6 +290,8 @@ def epoch_batches(
         seed: base random seed
         rank: this process's rank
         world: number of processes
+        sizes: atoms per molecule, enabling size bucketing
+        bucket: steps per size-sorted chunk
 
     Yields:
         Molecule indices for one batch
@@ -266,9 +299,42 @@ def epoch_batches(
     Examples:
         >>> [b.tolist() for b in epoch_batches(5, 2, epoch=0, world=1)]
         [[2, 4], [3, 0]]
+        >>> sizes = np.array([1, 9, 2, 8, 3, 7, 4, 6])
+        >>> [sorted(sizes[b].tolist()) for b in epoch_batches(8, 2, epoch=0, sizes=sizes)]
+        [[3, 4], [6, 7], [1, 2], [8, 9]]
     """
-    perm = np.random.default_rng((seed, epoch)).permutation(n)
+    rng = np.random.default_rng((seed, epoch))
+    perm = rng.permutation(n)
     per_step = batch_size * world
-    usable = (n // per_step) * per_step
-    mine = perm[:usable].reshape(-1, world, batch_size)[:, rank]
-    yield from mine
+    steps = perm[: (n // per_step) * per_step].reshape(-1, per_step)
+    if sizes is not None:
+        chunks = [
+            chunk[np.argsort(sizes[chunk], kind="stable")]
+            for chunk in np.array_split(steps.reshape(-1), max(1, len(steps) // bucket))
+        ]
+        steps = np.concatenate(chunks).reshape(-1, per_step)
+        steps = steps[rng.permutation(len(steps))]
+    yield from steps.reshape(-1, world, batch_size)[:, rank]
+
+
+def stratified_subset(ds: PackedDataset, n: int, seed: int = 0) -> np.ndarray:
+    """Choose molecules so each source keeps its share of the dataset.
+
+    Args:
+        ds: packed dataset with source labels
+        n: number of molecules to choose
+        seed: random seed
+
+    Returns:
+        Sorted molecule indices
+    """
+    rng = np.random.default_rng(seed)
+    source = np.asarray(ds.field("source"))
+    codes, counts = np.unique(source, return_counts=True)
+    quotas = np.floor(counts / counts.sum() * n).astype(int)
+    quotas[np.argsort(-(counts / counts.sum() * n - quotas))[: n - quotas.sum()]] += 1
+    picks = [
+        rng.choice(np.flatnonzero(source == c), size=min(q, cnt), replace=False)
+        for c, q, cnt in zip(codes, quotas, counts, strict=True)
+    ]
+    return np.sort(np.concatenate(picks))

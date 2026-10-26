@@ -14,7 +14,7 @@ from sparse_moe_mlip.bench.timing import (
     time_inference,
     time_training_step,
 )
-from sparse_moe_mlip.data.packed import PackedDataset
+from sparse_moe_mlip.data.packed import PackedDataset, stratified_subset, write_packed
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
@@ -78,6 +78,11 @@ def main(argv: list[str] | None = None) -> None:
     p_ref = sub.add_parser("reference", help="fit charge/spin-aware reference energies")
     p_ref.add_argument("train", type=Path, help="packed training dataset")
     p_ref.add_argument("out", type=Path, help="output JSON")
+    p_sub = sub.add_parser("subset", help="write a source-stratified random subset")
+    p_sub.add_argument("source", type=Path, help="packed dataset")
+    p_sub.add_argument("out", type=Path, help="packed dataset directory to create")
+    p_sub.add_argument("--n", type=int, required=True, help="molecules to keep")
+    p_sub.add_argument("--seed", type=int, default=0)
     p_eval = sub.add_parser("eval", help="evaluate a checkpoint")
     p_eval.add_argument("config", type=Path)
     p_eval.add_argument("checkpoint", type=Path)
@@ -102,6 +107,10 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(0 if done else UNFINISHED)
         case "reference":
             fit_reference(PackedDataset(args.train)).save(args.out)
+        case "subset":
+            ds = PackedDataset(args.source)
+            idx = stratified_subset(ds, args.n, args.seed)
+            print(f"wrote {write_packed(args.out, (ds[int(i)] for i in idx))} molecules")
         case "bench":
             _bench(args)
         case "eval":
