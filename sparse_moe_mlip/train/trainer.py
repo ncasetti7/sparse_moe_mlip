@@ -249,6 +249,8 @@ class Trainer:
             "train_loss": loss / steps,
             "train_force_mae": 1000 * force_abs / comps,
         }
+        if self.ctx.device.type == "cuda":
+            row["peak_gb"] = torch.cuda.max_memory_allocated(self.ctx.device) / 1e9
         path = self.out / "steps.csv"
         new = not path.exists()
         with path.open("a", newline="") as f:

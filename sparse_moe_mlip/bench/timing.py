@@ -22,12 +22,14 @@ class Timing:
         active_params: parameters used per atom
         ms: milliseconds per call
         molecules: molecules per call
+        peak_gb: peak GPU memory allocated during the timed calls (0 on CPU)
     """
 
     total_params: int
     active_params: int
     ms: float
     molecules: int
+    peak_gb: float = 0.0
 
     @property
     def gpu_hours_per_4m_epoch(self) -> float:
@@ -108,9 +110,15 @@ def time_training_step(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1)
         opt.step()
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     ms = _time(step, reps, warmup, device)
     total, active = model.parameter_counts()
-    return Timing(total, active, ms, z.shape[0])
+    return Timing(total, active, ms, z.shape[0], _peak_gb(device))
+
+
+def _peak_gb(device: torch.device) -> float:
+    return torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
 
 
 def time_inference(

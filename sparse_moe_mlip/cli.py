@@ -52,12 +52,14 @@ def _bench(args: argparse.Namespace) -> None:
             PRODUCTION,
             d=args.d,
             experts=experts,
+            ffn_mult=args.ffn_mult,
             direct_forces=not args.conservative,
         )
         row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
         if args.kind == "train":
             t = time_training_step(cfg, batch, bf16=not args.fp32)
             row |= {"total": t.total_params, "active": t.active_params, "ms_step": t.ms}
+            row["peak_gb"] = t.peak_gb
             row["gpu_h_per_4m_epoch"] = t.gpu_hours_per_4m_epoch
         else:
             moe = time_inference(cfg, batch, bf16=not args.fp32)
@@ -96,6 +98,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("kind", choices=["train", "speedup"])
     p_bench.add_argument("--d", type=int, default=PRODUCTION.d)
     p_bench.add_argument("--experts", type=int, nargs="+", default=[PRODUCTION.experts])
+    p_bench.add_argument("--ffn-mult", type=int, default=PRODUCTION.ffn_mult)
     p_bench.add_argument("--molecules", type=int, default=64)
     p_bench.add_argument("--atoms", type=int, default=128)
     p_bench.add_argument("--conservative", action="store_true")
