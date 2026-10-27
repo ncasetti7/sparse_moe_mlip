@@ -1,0 +1,16 @@
+# d2048 learning-rate sweep: one epoch, cosine with 10% warmup.
+model:
+  d: 2048
+  experts: 8
+  routing: element
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+    val_old: ${SMM_DATA}/omol4m/val
+  reference: ${SMM_DATA}/omol4m/reference.json
+optim:
+  lr: 3e-4
+  epochs: 1
+run:
+  out_dir: ${SMM_RUNS}/pilot/d2048_element_k8_lr3e-4

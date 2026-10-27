@@ -1,0 +1,16 @@
+# Recipe check against the old run (310/236/185/160/145 meV/Å on val_old over epochs 1-5).
+model:
+  d: 512
+  experts: 8
+  routing: element
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+    val_old: ${SMM_DATA}/omol4m/val
+  reference: ${SMM_DATA}/omol4m/reference.json
+optim:
+  lr: 3e-4
+  epochs: 5
+run:
+  out_dir: ${SMM_RUNS}/pilot/d512_element_k8_recipe
