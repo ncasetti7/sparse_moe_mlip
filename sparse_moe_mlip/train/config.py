@@ -130,12 +130,17 @@ class OptimSection(_Strict):
 
 
 class RunSection(_Strict):
-    """Output, precision, checkpointing, and time limits."""
+    """Output, precision, logging, checkpointing, and time limits.
+
+    `log_every` optimizer steps, the training loss and force error averaged over those steps
+    are appended to `steps.csv`.
+    """
 
     out_dir: Path
     seed: int = 0
     precision: Precision = Precision.BF16
     eval_every: int = 1
+    log_every: int = 100
     checkpoint_minutes: float = 30
     max_hours: float | None = None
     init_from: Path | None = None

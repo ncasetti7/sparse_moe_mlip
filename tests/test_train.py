@@ -75,7 +75,7 @@ def _config(
                 "warmup_fraction": warmup,
                 "schedule": schedule,
             },
-            "run": {"out_dir": out, "precision": "fp32"},
+            "run": {"out_dir": out, "precision": "fp32", "log_every": 4},
         }
     )
 
@@ -109,6 +109,8 @@ def test_training_reduces_validation_energy_error(data: Path, tmp_path: Path) ->
     errors = [float(r.split(",")[col]) for r in rows[1:]]
     assert first.done
     assert errors[-1] < 0.7 * errors[0]
+    step_rows = (tmp_path / "run" / "steps.csv").read_text().splitlines()
+    assert len(step_rows) == 1 + first.step // trainer.cfg.run.log_every
 
 
 def test_resumed_run_matches_uninterrupted_run(data: Path, tmp_path: Path) -> None:

@@ -236,6 +236,30 @@ class Trainer:
                     self.tb.add_scalar(k, v, int(row["epoch"]))
         print(" ".join(f"{k}={v:.5g}" for k, v in row.items()), flush=True)
 
+    def _log_steps(self, window: Tensor, steps: int) -> None:
+        """Append training metrics averaged over the last `steps` optimizer steps."""
+        loss, force_abs, comps = all_reduce_sum(window.clone()).tolist()
+        if not self.ctx.is_main:
+            return
+        p = self.progress
+        row = {
+            "step": p.step,
+            "epoch": p.epoch + p.step_in_epoch / self.steps_per_epoch,
+            "lr": self.opt.param_groups[0]["lr"],
+            "train_loss": loss / steps,
+            "train_force_mae": 1000 * force_abs / comps,
+        }
+        path = self.out / "steps.csv"
+        new = not path.exists()
+        with path.open("a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+        if self.tb is not None:
+            for k in ("lr", "train_loss", "train_force_mae"):
+                self.tb.add_scalar(f"steps/{k}", row[k], p.step)
+
     def _rotate(self, batch: Batch) -> Batch:
         rot = random_rotations(batch.z.shape[0], self.ctx.device).transpose(1, 2)
         return replace(batch, pos=batch.pos @ rot, forces=batch.forces @ rot)
@@ -307,11 +331,17 @@ class Trainer:
                 )
             )
             sums = torch.zeros(3, dtype=torch.float64, device=ctx.device)
+            window = torch.zeros_like(sums)
             steps = 0
             for atoms in step_atoms[p.step_in_epoch :].tolist():
-                sums += self._train_step(micro, atoms)
+                stats = self._train_step(micro, atoms)
+                sums += stats
+                window += stats
                 steps += 1
                 p.step_in_epoch += 1
+                if p.step % cfg.run.log_every == 0:
+                    self._log_steps(window, cfg.run.log_every)
+                    window.zero_()
                 now = time.monotonic()
                 if now - last_save > 60 * cfg.run.checkpoint_minutes:
                     self._save(LAST)
