@@ -9,7 +9,7 @@ from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
-from sparse_moe_mlip.model.moe import ExpertFFN, Routing
+from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Routing
 
 MAX_ABS_CHARGE = 10
 MAX_SPIN = 10
@@ -27,6 +27,7 @@ class ModelConfig:
         experts: experts per feed-forward layer (1 is dense)
         ffn_mult: expert hidden width as a multiple of `d`
         routing: expert assignment scheme
+        element_groups: element-to-expert table for element routing
         num_elements: size of the atomic-number vocabulary
         charge_spin: add molecular charge and spin embeddings to every atom
         direct_forces: predict forces with a head instead of differentiating the energy
@@ -38,6 +39,7 @@ class ModelConfig:
     experts: int = 8
     ffn_mult: int = 4
     routing: Routing = Routing.ELEMENT
+    element_groups: ElementGroups = ElementGroups.CHEMISTRY
     num_elements: int = 100
     charge_spin: bool = True
     direct_forces: bool = True
@@ -49,6 +51,10 @@ class ModelConfig:
             Field values with enums converted to strings
         """
         return {k: str(v) if isinstance(v, StrEnum) else v for k, v in asdict(self).items()}
+
+
+def _full_precision(x: Tensor) -> Tensor:
+    return x.float() if x.dtype in {torch.bfloat16, torch.float16} else x
 
 
 class Block(nn.Module):
@@ -71,19 +77,23 @@ class Block(nn.Module):
             cfg.ffn_mult * cfg.d,
             cfg.experts,
             routing=cfg.routing,
+            element_groups=cfg.element_groups,
             num_elements=cfg.num_elements,
         )
 
-    def forward(self, x: Tensor, key_mask: Tensor, z: Tensor) -> Tensor:  # ty: ignore[invalid-mutable-override]
-        """Update atom features.
+    def forward(  # ty: ignore[invalid-mutable-override]
+        self, x: Tensor, mask: Tensor, key_mask: Tensor, z: Tensor
+    ) -> Tensor:
+        """Update atom features; the feed-forward layer runs on real atoms only.
 
         Args:
             x: atom features, shape (batch, atoms, d)
+            mask: True for real atoms, shape (batch, atoms)
             key_mask: attention mask over keys, shape (batch, 1, atoms, atoms)
             z: atomic numbers, shape (batch, atoms)
 
         Returns:
-            Updated atom features
+            Updated atom features (padding rows receive no feed-forward update)
         """
         b, n, d = x.shape
         q, k, v = (
@@ -94,8 +104,11 @@ class Block(nn.Module):
         )
         attn = scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         x = x + self.o(attn.transpose(1, 2).reshape(b, n, d))
-        h = self.n2(x).reshape(b * n, d)
-        return x + self.ffn(h, z.reshape(-1)).reshape(b, n, d)
+        real = mask.reshape(-1)
+        h = self.n2(x).reshape(b * n, d)[real]
+        update = torch.zeros(b * n, d, dtype=h.dtype, device=h.device)
+        update[real] = self.ffn(h, z.reshape(-1)[real])
+        return x + update.reshape(b, n, d)
 
 
 class AtomTransformer(nn.Module):
@@ -144,8 +157,13 @@ class AtomTransformer(nn.Module):
             )
         key_mask = mask[:, None, None, :].expand(-1, 1, mask.shape[1], -1)
         for blk in self.blocks:
-            x = blk(x, key_mask, z)
+            x = blk(x, mask, key_mask, z)
         return x
+
+    def _energy(self, x: Tensor, mask: Tensor) -> Tensor:
+        with torch.autocast(x.device.type, enabled=False):
+            x = _full_precision(x)
+            return (self.energy_head(self.enorm(x)) * mask[..., None].to(x.dtype)).sum((1, 2))
 
     def forward(  # ty: ignore[invalid-mutable-override]
         self,
@@ -165,14 +183,16 @@ class AtomTransformer(nn.Module):
             spin: spin multiplicity per molecule, shape (batch,)
 
         Returns:
-            Energies, shape (batch,), and forces with padding zeroed, shape (batch, atoms, 3);
+            Energies, shape (batch,), and forces with padding zeroed, shape (batch, atoms, 3).
+            The output heads and the energy sum run in fp32 even under bf16 autocast, and
             conservative forces are computed with gradients enabled even under `torch.no_grad`
         """
         if self.cfg.direct_forces:
             x = self._features(z, pos, mask, charge, spin)
-            m = mask[..., None].to(x.dtype)
-            energy = (self.energy_head(self.enorm(x)) * m).sum((1, 2))
-            return energy, self.force_head(x) * m
+            with torch.autocast(x.device.type, enabled=False):
+                x_full = _full_precision(x)
+                forces = self.force_head(x_full) * mask[..., None].to(x_full.dtype)
+            return self._energy(x, mask), forces
         # Training differentiates the forces, and only the math attention kernel has a double
         # backward.
         attention = sdpa_kernel(SDPBackend.MATH) if self.training else nullcontext()
@@ -180,10 +200,9 @@ class AtomTransformer(nn.Module):
             if not pos.requires_grad:
                 pos = pos.detach().requires_grad_(True)
             x = self._features(z, pos, mask, charge, spin)
-            m = mask[..., None].to(x.dtype)
-            energy = (self.energy_head(self.enorm(x)) * m).sum((1, 2))
+            energy = self._energy(x, mask)
             (grad,) = torch.autograd.grad(energy.sum(), pos, create_graph=self.training)
-        return energy, -grad * m
+        return energy, -grad * mask[..., None]
 
     def parameter_counts(self) -> tuple[int, int]:
         """Count total parameters and parameters used per atom.

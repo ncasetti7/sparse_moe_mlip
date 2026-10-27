@@ -1,4 +1,4 @@
-"""Command-line interface: `smm train`, `smm reference`, and `smm eval`."""
+"""Command-line interface: `smm train|status|reference|subset|eval|bench`."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from sparse_moe_mlip.bench.timing import (
     time_inference,
     time_training_step,
 )
-from sparse_moe_mlip.data.packed import PackedDataset
+from sparse_moe_mlip.data.packed import PackedDataset, stratified_subset, write_packed
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
@@ -26,17 +26,22 @@ from sparse_moe_mlip.train.trainer import LAST, train
 UNFINISHED = 3
 
 
-def _eval(config: Path, weights: Path, split: str) -> dict[str, float]:
+def _eval(config: Path, weights: Path, split: str | None) -> dict[str, float]:
     cfg = RunConfig.from_yaml(config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ds = PackedDataset(cfg.data.val if split == "val" else cfg.data.train)
+    split = split or cfg.data.primary_val
+    sets = {"train": cfg.data.train, **cfg.data.val}
+    if split not in sets:
+        raise SystemExit(f"unknown split {split!r}; choose from {', '.join(sets)}")
+    ds = PackedDataset(sets[split])
     ref_path = cfg.data.reference or cfg.run.out_dir / "reference.json"
     offset = EnergyReference.load(ref_path).baseline(ds)
     model = AtomTransformer(cfg.model.build()).to(device)
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True)["model"])
     bs = cfg.data.val_batch_size
     batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
-    return evaluate(model, batches, device, bf16=cfg.run.precision == Precision.BF16)
+    bf16 = cfg.run.precision == Precision.BF16
+    return evaluate(model, batches, device, bf16=bf16, sources=ds.sources)
 
 
 def _bench(args: argparse.Namespace) -> None:
@@ -78,10 +83,15 @@ def main(argv: list[str] | None = None) -> None:
     p_ref = sub.add_parser("reference", help="fit charge/spin-aware reference energies")
     p_ref.add_argument("train", type=Path, help="packed training dataset")
     p_ref.add_argument("out", type=Path, help="output JSON")
+    p_sub = sub.add_parser("subset", help="write a source-stratified random subset")
+    p_sub.add_argument("source", type=Path, help="packed dataset")
+    p_sub.add_argument("out", type=Path, help="packed dataset directory to create")
+    p_sub.add_argument("--n", type=int, required=True, help="molecules to keep")
+    p_sub.add_argument("--seed", type=int, default=0)
     p_eval = sub.add_parser("eval", help="evaluate a checkpoint")
     p_eval.add_argument("config", type=Path)
     p_eval.add_argument("checkpoint", type=Path)
-    p_eval.add_argument("--split", choices=["val", "train"], default="val")
+    p_eval.add_argument("--split", help="'train' or a validation set name (default: the first)")
     p_bench = sub.add_parser("bench", help="time training steps or inference (production size)")
     p_bench.add_argument("kind", choices=["train", "speedup"])
     p_bench.add_argument("--d", type=int, default=PRODUCTION.d)
@@ -102,6 +112,10 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(0 if done else UNFINISHED)
         case "reference":
             fit_reference(PackedDataset(args.train)).save(args.out)
+        case "subset":
+            ds = PackedDataset(args.source)
+            idx = stratified_subset(ds, args.n, args.seed)
+            print(f"wrote {write_packed(args.out, (ds[int(i)] for i in idx))} molecules")
         case "bench":
             _bench(args)
         case "eval":

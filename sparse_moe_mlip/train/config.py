@@ -8,7 +8,7 @@ from typing import Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from sparse_moe_mlip.model import ModelConfig, Routing
+from sparse_moe_mlip.model import ElementGroups, ModelConfig, Routing
 
 
 class Schedule(StrEnum):
@@ -17,6 +17,13 @@ class Schedule(StrEnum):
     COSINE = "cosine"
     WSD = "wsd"
     CONSTANT = "constant"
+
+
+class Loss(StrEnum):
+    """Error measures for the training loss."""
+
+    MAE = "mae"
+    MSE = "mse"
 
 
 class Precision(StrEnum):
@@ -39,6 +46,7 @@ class ModelSection(_Strict):
     experts: int = 8
     ffn_mult: int = 4
     routing: Routing = Routing.ELEMENT
+    element_groups: ElementGroups = ElementGroups.CHEMISTRY
     num_elements: int = 100
     charge_spin: bool = True
     direct_forces: bool = True
@@ -53,29 +61,70 @@ class ModelSection(_Strict):
 
 
 class DataSection(_Strict):
-    """Training and validation data."""
+    """Training and validation data.
+
+    `val` names one or more validation sets; the first selects the best checkpoint. Each
+    optimizer step averages `global_batch_size` molecules, accumulated over micro-batches of
+    `micro_batch_size` molecules per GPU. `bucket` is the number of micro-batches whose
+    molecules are sorted by size together to reduce padding (`None` disables bucketing).
+    """
 
     train: Path
-    val: Path
+    val: dict[str, Path] = Field(min_length=1)
     reference: Path | None = None
-    batch_size: int = 64
+    global_batch_size: int = 2048
+    micro_batch_size: int = 64
     val_batch_size: int = 128
+    bucket: int | None = 32
     rotate: bool = True
     workers: int = 4
 
+    @property
+    def primary_val(self) -> str:
+        """Name of the validation set that selects the best checkpoint."""
+        return next(iter(self.val))
+
+    def accumulation(self, world: int) -> int:
+        """Return the micro-batches each GPU accumulates per optimizer step.
+
+        Args:
+            world: number of GPUs
+
+        Returns:
+            Micro-batches per optimizer step
+
+        Raises:
+            ValueError: the global batch is not a whole number of micro-batches on every GPU
+
+        Examples:
+            >>> DataSection(train="t", val={"v": "v"}).accumulation(8)
+            4
+        """
+        per_round = self.micro_batch_size * world
+        if self.global_batch_size % per_round:
+            raise ValueError(
+                f"global_batch_size {self.global_batch_size} is not a multiple of "
+                f"micro_batch_size x GPUs = {per_round}"
+            )
+        return self.global_batch_size // per_round
+
 
 class OptimSection(_Strict):
-    """Optimizer and learning-rate schedule."""
+    """Optimizer, loss, and learning-rate schedule.
 
-    lr: float = 1e-4
-    weight_decay: float = 0
+    Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259).
+    """
+
+    lr: float = 3e-4
+    weight_decay: float = 1e-3
     epochs: int = 100
-    warmup_epochs: float = 2
+    warmup_fraction: float = Field(0.1, ge=0, lt=1)
     schedule: Schedule = Schedule.COSINE
     min_lr_mult: float = 0.05
     decay_fraction: float = 0.2
-    grad_clip: float = 1
-    energy_weight: float = 0.1
+    grad_clip: float = 100
+    loss: Loss = Loss.MAE
+    energy_weight: float = 1
 
 
 class RunSection(_Strict):

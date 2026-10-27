@@ -8,8 +8,16 @@ from torch.nn.functional import softmax
 
 from sparse_moe_mlip.model.dispatch import expert_ffn
 
-# Most common OMol25 elements, assigned to experts round-robin; all others use expert 0.
+# Ten most common OMol25 elements, assigned to experts round-robin; all others use expert 0.
 COMMON_ELEMENTS = (1, 6, 7, 8, 9, 16, 15, 17, 5, 35)
+
+HALOGENS = (9, 17, 35, 53, 85)
+P_BLOCK = (2, 5, 10, 14, 15, 16, 18, 32, 33, 34, 36, 51, 52, 54, 86)
+TRANSITION = (*range(21, 31), *range(39, 49), *range(57, 81), *range(89, 100))
+OTHER_METALS = (3, 4, 11, 12, 13, 19, 20, 31, 37, 38, 49, 50, 55, 56, 81, 82, 83, 84, 87, 88)
+# H, C, O, N, then halogens, other p-block nonmetals and metalloids (with noble gases),
+# transition metals with lanthanides and actinides, and alkali, alkaline-earth, and other metals.
+CHEMISTRY_GROUPS = ((1,), (6,), (8,), (7,), HALOGENS, P_BLOCK, TRANSITION, OTHER_METALS)
 
 
 class Routing(StrEnum):
@@ -19,25 +27,55 @@ class Routing(StrEnum):
     LOSS_FREE = "loss_free"
 
 
-def element_to_expert(num_elements: int, num_experts: int) -> Tensor:
+class ElementGroups(StrEnum):
+    """Element-to-expert tables for element routing."""
+
+    CHEMISTRY = "chemistry"
+    FREQUENCY = "frequency"
+
+
+def element_to_expert(
+    num_elements: int, num_experts: int, groups: ElementGroups = ElementGroups.CHEMISTRY
+) -> Tensor:
     """Build the fixed element-to-expert lookup table.
+
+    `CHEMISTRY` gives H, C, O, and N their own experts and groups every other element by its
+    place in the periodic table (`CHEMISTRY_GROUPS`); group `g` uses expert `g % num_experts`, so
+    with more experts than groups the extra experts are unused. `FREQUENCY` assigns the ten most
+    common elements round-robin and sends every other element to expert 0.
 
     Args:
         num_elements: size of the atomic-number vocabulary
         num_experts: number of experts
+        groups: which table to build
 
     Returns:
         Expert index for each atomic number, shape (num_elements,)
 
+    Raises:
+        ValueError: groups is not recognized
+
     Examples:
-        >>> table = element_to_expert(10, 4)
+        >>> table = element_to_expert(100, 8)
+        >>> [table[z].item() for z in (1, 6, 8, 7, 17, 16, 26, 11)]
+        [0, 1, 2, 3, 4, 5, 6, 7]
+        >>> table = element_to_expert(10, 4, ElementGroups.FREQUENCY)
         >>> [table[z].item() for z in (1, 6, 7, 8, 9, 2)]
         [0, 1, 2, 3, 0, 0]
     """
     table = torch.zeros(num_elements, dtype=torch.long)
-    for rank, z in enumerate(COMMON_ELEMENTS):
-        if z < num_elements:
-            table[z] = rank % num_experts
+    match ElementGroups(groups):
+        case ElementGroups.CHEMISTRY:
+            for g, members in enumerate(CHEMISTRY_GROUPS):
+                for z in members:
+                    if z < num_elements:
+                        table[z] = g % num_experts
+        case ElementGroups.FREQUENCY:
+            for rank, z in enumerate(COMMON_ELEMENTS):
+                if z < num_elements:
+                    table[z] = rank % num_experts
+        case _:
+            raise ValueError(f"Unknown element groups: {groups}")
     return table
 
 
@@ -61,6 +99,7 @@ class ExpertFFN(nn.Module):
         num_experts: int,
         *,
         routing: Routing = Routing.ELEMENT,
+        element_groups: ElementGroups = ElementGroups.CHEMISTRY,
         num_elements: int = 100,
         bias_rate: float = 1e-3,
         load_decay: float = 0.98,
@@ -72,6 +111,7 @@ class ExpertFFN(nn.Module):
             d_ff: hidden width of each expert
             num_experts: number of experts
             routing: expert assignment scheme
+            element_groups: element-to-expert table for element routing
             num_elements: size of the atomic-number vocabulary
             bias_rate: step size of the loss-free balancing bias
             load_decay: decay of the running expert-load average
@@ -85,7 +125,7 @@ class ExpertFFN(nn.Module):
         self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
         self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
         self.b2 = nn.Parameter(torch.zeros(num_experts, d))
-        self.register_buffer("z2e", element_to_expert(num_elements, num_experts))
+        self.register_buffer("z2e", element_to_expert(num_elements, num_experts, element_groups))
         if self.routing == Routing.LOSS_FREE:
             self.gate = nn.Linear(d, num_experts)
             self.register_buffer("ebias", torch.zeros(num_experts))

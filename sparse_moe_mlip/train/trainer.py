@@ -4,6 +4,8 @@ import csv
 import math
 import time
 from collections.abc import Iterator
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -19,13 +21,13 @@ from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.checkpoint import Progress
-from sparse_moe_mlip.train.config import Precision, RunConfig
+from sparse_moe_mlip.train.config import Loss, Precision, RunConfig
 from sparse_moe_mlip.train.distributed import Context, all_reduce_sum, setup, teardown
 from sparse_moe_mlip.train.schedule import lr_multiplier
 
 LAST = "last.pt"
 BEST = "best.pt"
-# Batches between walltime checks; every rank must stop at the same batch.
+# Optimizer steps between walltime checks; every rank must stop at the same step.
 SYNC_EVERY = 50
 
 
@@ -78,28 +80,50 @@ def random_rotations(n: int, device: torch.device) -> Tensor:
 
 
 def loss_terms(
-    batch: Batch, energy: Tensor, forces: Tensor, energy_weight: float
+    batch: Batch,
+    energy: Tensor,
+    forces: Tensor,
+    *,
+    loss: Loss,
+    energy_weight: float,
+    atoms: float,
+    molecules: float,
 ) -> tuple[Tensor, Tensor]:
-    """Compute the training loss and the batch force MAE.
+    """Compute one micro-batch's share of an optimizer step's loss.
 
-    Forces use the per-atom squared error; energies use the squared error of the energy per
-    atom, so large molecules do not dominate the energy term.
+    Forces use the error per force component (MAE) or the squared error per atom (MSE);
+    energies use the error of the energy per atom, so large molecules do not dominate the energy
+    term. Error sums are divided by the atoms and molecules of the whole optimizer step, across
+    every micro-batch and GPU, so the shares add up to the step's loss no matter how unevenly
+    size bucketing splits atoms between micro-batches.
 
     Args:
         batch: reference batch
         energy: predicted energies
         forces: predicted forces
+        loss: error measure
         energy_weight: weight of the energy term
+        atoms: atoms in the optimizer step
+        molecules: molecules in the optimizer step
 
     Returns:
-        Loss and force mean absolute error (eV/Å)
+        Loss share and summed absolute force-component error
+
+    Raises:
+        ValueError: loss is not recognized
     """
-    m = batch.mask[..., None]
-    diff = (forces.float() - batch.forces) * m
-    force_loss = diff.pow(2).sum() / batch.mask.sum()
-    energy_loss = ((energy.float() - batch.energy) / batch.natoms).pow(2).mean()
-    force_mae = diff.abs().sum() / (3 * batch.mask.sum())
-    return force_loss + energy_weight * energy_loss, force_mae.detach()
+    diff = (forces.float() - batch.forces) * batch.mask[..., None]
+    e_diff = (energy.float() - batch.energy) / batch.natoms
+    match loss:
+        case Loss.MAE:
+            force_term = diff.abs().sum() / (3 * atoms)
+            energy_term = e_diff.abs().sum() / molecules
+        case Loss.MSE:
+            force_term = diff.pow(2).sum() / atoms
+            energy_term = e_diff.pow(2).sum() / molecules
+        case _:
+            raise ValueError(f"Unknown loss: {loss}")
+    return force_term + energy_weight * energy_term, diff.abs().sum().detach()
 
 
 class Trainer:
@@ -119,9 +143,11 @@ class Trainer:
             cfg.to_yaml(self.out / "config.yaml")
         torch.manual_seed(cfg.run.seed + ctx.rank)
         self.train_ds = PackedDataset(cfg.data.train)
-        self.val_ds = PackedDataset(cfg.data.val)
+        self.train_natoms = self.train_ds.natoms
+        self.val_sets = {name: PackedDataset(path) for name, path in cfg.data.val.items()}
         ref = self._reference()
-        self.train_offset, self.val_offset = ref.baseline(self.train_ds), ref.baseline(self.val_ds)
+        self.train_offset = ref.baseline(self.train_ds)
+        self.val_offsets = {name: ref.baseline(ds) for name, ds in self.val_sets.items()}
 
         self.model = AtomTransformer(cfg.model.build()).to(ctx.device)
         self.opt = torch.optim.AdamW(
@@ -133,9 +159,10 @@ class Trainer:
             if ctx.world > 1 and ctx.device.type == "cuda"
             else self.model
         )
-        self.batches_per_epoch = len(self.train_ds) // (cfg.data.batch_size * ctx.world)
-        self.total_steps = cfg.optim.epochs * self.batches_per_epoch
-        self.warmup_steps = math.ceil(cfg.optim.warmup_epochs * self.batches_per_epoch)
+        self.accum = cfg.data.accumulation(ctx.world)
+        self.steps_per_epoch = len(self.train_ds) // cfg.data.global_batch_size
+        self.total_steps = cfg.optim.epochs * self.steps_per_epoch
+        self.warmup_steps = math.ceil(cfg.optim.warmup_fraction * self.total_steps)
         self.bf16 = cfg.run.precision == Precision.BF16
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
 
@@ -164,11 +191,30 @@ class Trainer:
         if self.ctx.is_main:
             checkpoint.save(self.out / name, self.model, self.opt, self.progress)
 
-    def _val_batches(self) -> Iterator[Batch]:
-        n, bs = len(self.val_ds), self.cfg.data.val_batch_size
-        mine = np.array_split(np.arange(n), self.ctx.world)[self.ctx.rank]
+    def _epoch_plan(self, epoch: int) -> tuple[list[np.ndarray], Tensor]:
+        """Return this rank's micro-batches for an epoch and the atoms in each optimizer step."""
+        data = self.cfg.data
+        index_batches = list(
+            epoch_batches(
+                len(self.train_ds),
+                data.micro_batch_size,
+                epoch=epoch,
+                seed=self.cfg.run.seed,
+                rank=self.ctx.rank,
+                world=self.ctx.world,
+                sizes=None if data.bucket is None else self.train_natoms,
+                bucket=data.bucket or 1,
+            )
+        )[: self.steps_per_epoch * self.accum]
+        local = torch.tensor([float(self.train_natoms[b].sum()) for b in index_batches])
+        step_atoms = local.double().reshape(-1, self.accum).sum(1)
+        return index_batches, all_reduce_sum(step_atoms.to(self.ctx.device)).cpu()
+
+    def _val_batches(self, name: str) -> Iterator[Batch]:
+        ds, bs = self.val_sets[name], self.cfg.data.val_batch_size
+        mine = np.array_split(np.arange(len(ds)), self.ctx.world)[self.ctx.rank]
         index_batches = [mine[i : i + bs] for i in range(0, len(mine), bs)]
-        yield from _loader(self.val_ds, index_batches, self.val_offset, self.cfg.data.workers)
+        yield from _loader(ds, index_batches, self.val_offsets[name], self.cfg.data.workers)
 
     def _log(self, row: dict[str, float]) -> None:
         if not self.ctx.is_main:
@@ -186,7 +232,16 @@ class Trainer:
                     self.tb.add_scalar(k, v, int(row["epoch"]))
         print(" ".join(f"{k}={v:.5g}" for k, v in row.items()), flush=True)
 
-    def _train_step(self, batch: Batch) -> tuple[Tensor, Tensor]:
+    def _rotate(self, batch: Batch) -> Batch:
+        rot = random_rotations(batch.z.shape[0], self.ctx.device).transpose(1, 2)
+        return replace(batch, pos=batch.pos @ rot, forces=batch.forces @ rot)
+
+    def _train_step(self, micro: Iterator[Batch], atoms: float) -> Tensor:
+        """Take one optimizer step over `accum` micro-batches.
+
+        Returns:
+            This rank's loss share, summed absolute force error, and force components
+        """
         cfg = self.cfg
         mult = lr_multiplier(
             self.progress.step,
@@ -198,28 +253,34 @@ class Trainer:
         )
         for g in self.opt.param_groups:
             g["lr"] = cfg.optim.lr * mult
-        if cfg.data.rotate:
-            rot = random_rotations(batch.z.shape[0], self.ctx.device)
-            batch = Batch(
-                z=batch.z,
-                pos=batch.pos @ rot.transpose(1, 2),
-                mask=batch.mask,
-                forces=batch.forces @ rot.transpose(1, 2),
-                energy=batch.energy,
-                charge=batch.charge,
-                spin=batch.spin,
-                natoms=batch.natoms,
-            )
         self.opt.zero_grad(set_to_none=True)
-        with torch.autocast(self.ctx.device.type, dtype=torch.bfloat16, enabled=self.bf16):
-            energy, forces = self.net(batch.z, batch.pos, batch.mask, batch.charge, batch.spin)
-        loss, force_mae = loss_terms(batch, energy, forces, cfg.optim.energy_weight)
-        loss.backward()
+        stats = torch.zeros(3, dtype=torch.float64, device=self.ctx.device)
+        for i in range(self.accum):
+            batch = next(micro).to(self.ctx.device)
+            if cfg.data.rotate:
+                batch = self._rotate(batch)
+            defer_sync = i < self.accum - 1 and isinstance(self.net, DistributedDataParallel)
+            with self.net.no_sync() if defer_sync else nullcontext():
+                with torch.autocast(self.ctx.device.type, dtype=torch.bfloat16, enabled=self.bf16):
+                    energy, forces = self.net(
+                        batch.z, batch.pos, batch.mask, batch.charge, batch.spin
+                    )
+                loss, force_abs = loss_terms(
+                    batch,
+                    energy,
+                    forces,
+                    loss=cfg.optim.loss,
+                    energy_weight=cfg.optim.energy_weight,
+                    atoms=atoms,
+                    molecules=cfg.data.global_batch_size,
+                )
+                (loss * self.ctx.world).backward()
+            stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
         if cfg.optim.grad_clip > 0:
             nn.utils.clip_grad_norm_(self.model.parameters(), cfg.optim.grad_clip)
         self.opt.step()
         self.progress.step += 1
-        return loss.detach(), force_mae
+        return stats
 
     def fit(self) -> Progress:
         """Train until the configured epochs or the walltime limit, whichever comes first.
@@ -232,50 +293,47 @@ class Trainer:
         limit = None if cfg.run.max_hours is None else cfg.run.max_hours * 3600
         self.net.train()
         while p.epoch < cfg.optim.epochs and not p.done:
-            index_batches = list(
-                epoch_batches(
-                    len(self.train_ds),
-                    cfg.data.batch_size,
-                    epoch=p.epoch,
-                    seed=cfg.run.seed,
-                    rank=ctx.rank,
-                    world=ctx.world,
+            index_batches, step_atoms = self._epoch_plan(p.epoch)
+            micro = iter(
+                _loader(
+                    self.train_ds,
+                    index_batches[p.step_in_epoch * self.accum :],
+                    self.train_offset,
+                    cfg.data.workers,
                 )
-            )[p.batch_in_epoch :]
+            )
             sums = torch.zeros(3, dtype=torch.float64, device=ctx.device)
-            for cpu_batch in _loader(
-                self.train_ds, index_batches, self.train_offset, cfg.data.workers
-            ):
-                loss, mae = self._train_step(cpu_batch.to(ctx.device))
-                sums[0] += loss
-                sums[1] += mae
-                sums[2] += 1
-                p.batch_in_epoch += 1
+            steps = 0
+            for atoms in step_atoms[p.step_in_epoch :].tolist():
+                sums += self._train_step(micro, atoms)
+                steps += 1
+                p.step_in_epoch += 1
                 now = time.monotonic()
                 if now - last_save > 60 * cfg.run.checkpoint_minutes:
                     self._save(LAST)
                     last_save = now
-                if limit is not None and p.batch_in_epoch % SYNC_EVERY == 0:
+                if limit is not None and p.step_in_epoch % SYNC_EVERY == 0:
                     over = torch.tensor([float(now - start > limit)], device=ctx.device)
                     if all_reduce_sum(over).item() > 0:
                         self._save(LAST)
                         return p
             p.epoch += 1
-            p.batch_in_epoch = 0
+            p.step_in_epoch = 0
             all_reduce_sum(sums)
             row = {
                 "epoch": float(p.epoch),
                 "step": float(p.step),
                 "lr": self.opt.param_groups[0]["lr"],
-                "train_loss": float(sums[0] / sums[2]),
+                "train_loss": float(sums[0]) / max(1, steps),
                 "train_force_mae": 1000 * float(sums[1] / sums[2]),
             }
             if p.epoch % cfg.run.eval_every == 0 or p.epoch == cfg.optim.epochs:
-                val = evaluate(self.model, self._val_batches(), ctx.device, bf16=self.bf16)
-                row |= {f"val_{k}": v for k, v in val.items()}
-                if val["force_mae"] < p.best_val:
-                    p.best_val, p.best_epoch = val["force_mae"], p.epoch
-                    self._save(BEST)
+                for name in cfg.data.val:
+                    val = evaluate(self.model, self._val_batches(name), ctx.device, bf16=self.bf16)
+                    row |= {f"{name}_{k}": v for k, v in val.items()}
+                    if name == cfg.data.primary_val and val["force_mae"] < p.best_val:
+                        p.best_val, p.best_epoch = val["force_mae"], p.epoch
+                        self._save(BEST)
                 row |= {"best_val_force_mae": p.best_val, "best_epoch": float(p.best_epoch)}
             self._log(row)
             self._save(LAST)

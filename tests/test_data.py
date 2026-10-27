@@ -6,7 +6,13 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 from pytest import approx
 
-from sparse_moe_mlip.data.packed import PackedDataset, Structure, epoch_batches, write_packed
+from sparse_moe_mlip.data.packed import (
+    PackedDataset,
+    Structure,
+    epoch_batches,
+    stratified_subset,
+    write_packed,
+)
 from sparse_moe_mlip.data.reference import fit_reference
 
 RNG = np.random.default_rng(0)
@@ -82,3 +88,31 @@ def test_reference_recovers_element_charge_and_spin_terms(tmp_path: Path) -> Non
     assert ref.charge == approx(0.5, abs=1e-6)
     assert ref.unpaired == approx(-0.2, abs=1e-6)
     assert_allclose(ref.baseline(ds), np.asarray(ds.field("energy")), atol=1e-6)
+
+
+def test_size_buckets_reduce_padding() -> None:
+    """Size bucketing cuts the padded atoms per batch while still covering the same molecules."""
+    sizes = RNG.integers(5, 300, size=4000)
+    plain = list(epoch_batches(4000, 64, epoch=0))
+    bucketed = list(epoch_batches(4000, 64, epoch=0, sizes=sizes))
+    padded = [sum(len(b) * sizes[b].max() for b in batches) for batches in (plain, bucketed)]
+    assert padded[1] < 0.6 * padded[0]
+    assert sorted(np.concatenate(plain).tolist()) == sorted(np.concatenate(bucketed).tolist())
+
+
+def test_stratified_subset_keeps_source_shares(tmp_path: Path) -> None:
+    """A stratified subset keeps each source's share and round-trips the source labels."""
+    sources = ["biomolecules"] * 60 + ["electrolytes"] * 30 + ["metal_complexes"] * 10
+    mols = [_molecule(3) for _ in sources]
+    labeled = [
+        Structure(m.numbers, m.positions, m.forces, m.energy, m.charge, m.spin, src)
+        for m, src in zip(mols, sources, strict=True)
+    ]
+    write_packed(tmp_path / "ds", labeled)
+    ds = PackedDataset(tmp_path / "ds")
+    picked = [ds[int(i)].source for i in stratified_subset(ds, 20)]
+    assert [picked.count(s) for s in ("biomolecules", "electrolytes", "metal_complexes")] == [
+        12,
+        6,
+        2,
+    ]

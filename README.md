@@ -11,6 +11,8 @@
 Graph-free transformer machine-learned interatomic potential (MLIP) whose per-atom feed-forward
 layers are a sparse mixture of experts: each atom is evaluated by a single expert, so total
 parameters grow with the number of experts while the cost per atom stays that of one expert.
+Atoms are routed either by element (fixed groups: H, C, O, N, halogens, other p-block,
+transition metals, other metals) or by a learned gate balanced without an auxiliary loss.
 
 ## Environments
 
@@ -29,17 +31,26 @@ pixi run --frozen test
 ## Data
 
 Training reads a packed dataset: flat per-atom arrays (atomic numbers, positions, forces) and
-per-molecule arrays (energy, charge, spin) with offsets, memory-mapped at load time. Convert
-OMol25 `.aselmdb` shards once:
+per-molecule arrays (energy, charge, spin, source subset) with offsets, memory-mapped at load
+time. Convert OMol25 `.aselmdb` shards once; the source subset is OMol25's `data_id`:
 
 ```sh
 pixi run --frozen -e dev smm-convert /path/to/shards /path/to/packed/train
-pixi run --frozen -e dev smm-convert /path/to/shards /path/to/packed/val --selection val_indices.npy
+pixi run --frozen -e dev smm-convert /path/to/val_shards /path/to/packed/val
+pixi run --frozen -e dev smm subset /path/to/packed/val /path/to/packed/val_20k --n 20000
 ```
+
+`smm subset` keeps each source's share of the dataset, so a small validation set used during
+training reflects the full one; report final numbers on the full validation set.
 
 ## Training
 
 Each run is one YAML file in [configs](configs). Paths may use `${SMM_DATA}` and `${SMM_RUNS}`.
+Defaults follow the graph-free transformer recipe (Kreiman et al., arXiv 2510.02259): MAE loss
+on forces and per-atom energy, 2048 molecules per optimizer step accumulated over per-GPU
+micro-batches, AdamW with weight decay 1e-3, cosine decay after 10% warmup, gradient clipping
+at 100. Micro-batches hold molecules of similar size to reduce padding. `data.val` maps names
+to validation sets; the first one selects `best.pt`.
 
 ```sh
 export SMM_DATA=/path/to/packed SMM_RUNS=/path/to/runs
@@ -48,6 +59,9 @@ pixi run --frozen -e cuda torchrun --standalone --nproc-per-node=2 \
     -m sparse_moe_mlip train configs/d2048_element_k8.yaml                 # several GPUs
 pixi run --frozen -e cuda smm eval configs/d512_element_k8.yaml $SMM_RUNS/d512_element_k8/best.pt
 ```
+
+`smm eval` reports force and energy errors overall, by charge/spin state, and by source subset;
+`--split` picks `train` or a validation set by name.
 
 Runs write `config.yaml`, `reference.json`, `metrics.csv`, TensorBoard logs, `last.pt` and
 `best.pt` to their output directory, and resume from `last.pt` when restarted.

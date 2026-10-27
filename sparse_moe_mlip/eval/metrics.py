@@ -1,7 +1,6 @@
-"""Force and energy errors, overall and by charge/spin state."""
+"""Force and energy errors, overall, by charge/spin state, and by source subset."""
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
 
 import torch
 from torch import Tensor, nn
@@ -29,45 +28,41 @@ def charge_spin_group(charge: Tensor, spin: Tensor) -> Tensor:
     return (charge != 0).long() + 2 * (spin != 1).long()
 
 
-@dataclass(slots=True)
-class ErrorSums:
-    """Running absolute-error sums, reduced across processes before reporting.
+class GroupErrors:
+    """Running absolute-error sums per molecule group, reduced across processes before reporting.
 
-    Attributes:
-        force_abs: summed absolute force-component error per group
-        force_count: force components per group
-        energy_abs: summed absolute per-atom energy error per group
-        energy_count: molecules per group
+    Rows of `sums` are the force-component error, force components, per-atom energy error,
+    total energy error, and molecules, each per group.
     """
 
-    force_abs: Tensor = field(default_factory=lambda: torch.zeros(len(GROUPS), dtype=torch.float64))
-    force_count: Tensor = field(
-        default_factory=lambda: torch.zeros(len(GROUPS), dtype=torch.float64)
-    )
-    energy_abs: Tensor = field(
-        default_factory=lambda: torch.zeros(len(GROUPS), dtype=torch.float64)
-    )
-    energy_count: Tensor = field(
-        default_factory=lambda: torch.zeros(len(GROUPS), dtype=torch.float64)
-    )
+    def __init__(self, names: Sequence[str]) -> None:
+        """Start empty sums.
 
-    def add(self, batch: Batch, energy: Tensor, forces: Tensor) -> None:
+        Args:
+            names: group names, indexed by group code
+        """
+        self.names = tuple(names)
+        self.sums = torch.zeros(5, len(self.names), dtype=torch.float64)
+
+    def add(self, group: Tensor, batch: Batch, energy: Tensor, forces: Tensor) -> None:
         """Accumulate errors for one batch.
 
         Args:
+            group: group code per molecule
             batch: reference batch
             energy: predicted energies
             forces: predicted forces
         """
-        group = charge_spin_group(batch.charge, batch.spin).cpu()
         m = batch.mask[..., None]
-        f_err = ((forces.float() - batch.forces).abs() * m).sum((1, 2)).double().cpu()
-        e_err = ((energy.float() - batch.energy).abs() / batch.natoms).double().cpu()
-        ones = torch.ones_like(e_err)
-        self.force_abs.index_add_(0, group, f_err)
-        self.force_count.index_add_(0, group, 3 * batch.natoms.double().cpu())
-        self.energy_abs.index_add_(0, group, e_err)
-        self.energy_count.index_add_(0, group, ones)
+        e_abs = (energy.float() - batch.energy).abs()
+        rows = (
+            ((forces.float() - batch.forces).abs() * m).sum((1, 2)),
+            3 * batch.natoms,
+            e_abs / batch.natoms,
+            e_abs,
+            torch.ones_like(e_abs),
+        )
+        self.sums.index_add_(1, group.cpu(), torch.stack(rows).double().cpu())
 
     def reduce(self, device: torch.device) -> None:
         """Sum the error totals across processes.
@@ -75,27 +70,39 @@ class ErrorSums:
         Args:
             device: device used for the collective
         """
-        for name in ("force_abs", "force_count", "energy_abs", "energy_count"):
-            setattr(self, name, all_reduce_sum(getattr(self, name).to(device)).cpu())
+        self.sums = all_reduce_sum(self.sums.to(device)).cpu()
 
-    def summary(self) -> dict[str, float]:
-        """Report mean absolute errors in meV/Å (forces) and meV/atom (energies).
+    def summary(self, *, energies: bool) -> dict[str, float]:
+        """Report mean absolute errors in meV/Å (forces) and meV or meV/atom (energies).
+
+        Args:
+            energies: also report each group's energy errors
 
         Returns:
             Overall and per-group errors
         """
+        f_abs, f_count, e_atom, e_total, mols = self.sums
         out = {
-            "force_mae": 1000 * float(self.force_abs.sum() / self.force_count.sum()),
-            "energy_mae": 1000 * float(self.energy_abs.sum() / self.energy_count.sum()),
+            "force_mae": 1000 * float(f_abs.sum() / f_count.sum()),
+            "energy_mae": 1000 * float(e_atom.sum() / mols.sum()),
+            "energy_total_mae": 1000 * float(e_total.sum() / mols.sum()),
         }
-        for g, name in enumerate(GROUPS):
-            if self.force_count[g] > 0:
-                out[f"force_mae_{name}"] = 1000 * float(self.force_abs[g] / self.force_count[g])
+        for g, name in enumerate(self.names):
+            if mols[g] > 0:
+                out[f"force_mae_{name}"] = 1000 * float(f_abs[g] / f_count[g])
+                if energies:
+                    out[f"energy_mae_{name}"] = 1000 * float(e_atom[g] / mols[g])
+                    out[f"energy_total_mae_{name}"] = 1000 * float(e_total[g] / mols[g])
         return out
 
 
 def evaluate(
-    model: nn.Module, batches: Iterable[Batch], device: torch.device, *, bf16: bool
+    model: nn.Module,
+    batches: Iterable[Batch],
+    device: torch.device,
+    *,
+    bf16: bool,
+    sources: Sequence[str] | None = None,
 ) -> dict[str, float]:
     """Compute validation errors over every batch on this process, reduced across processes.
 
@@ -104,11 +111,13 @@ def evaluate(
         batches: CPU batches assigned to this process
         device: device to run on
         bf16: run the forward pass in bf16 autocast
+        sources: source names indexed by `Batch.source`, to also report per-source errors
 
     Returns:
-        Overall and per-group mean absolute errors
+        Overall, per-charge/spin-group, and optionally per-source mean absolute errors
     """
-    sums = ErrorSums()
+    by_state = GroupErrors(GROUPS)
+    by_source = None if sources is None else GroupErrors(sources)
     was_training = model.training
     model.eval()
     with torch.no_grad():
@@ -116,7 +125,13 @@ def evaluate(
             batch = cpu_batch.to(device)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
                 energy, forces = model(batch.z, batch.pos, batch.mask, batch.charge, batch.spin)
-            sums.add(batch, energy, forces)
+            by_state.add(charge_spin_group(batch.charge, batch.spin), batch, energy, forces)
+            if by_source is not None:
+                by_source.add(batch.source, batch, energy, forces)
     model.train(was_training)
-    sums.reduce(device)
-    return sums.summary()
+    by_state.reduce(device)
+    out = by_state.summary(energies=False)
+    if by_source is not None:
+        by_source.reduce(device)
+        out |= by_source.summary(energies=True)
+    return out
