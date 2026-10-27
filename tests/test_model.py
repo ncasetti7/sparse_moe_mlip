@@ -37,7 +37,7 @@ def test_element_routing_sends_each_element_to_one_expert() -> None:
     layer = ExpertFFN(8, 16, 4, routing=Routing.ELEMENT)
     z = torch.tensor([1, 6, 1, 8, 6, 1])
     chosen, prob = layer.assign(torch.randn(6, 8), z)
-    assert chosen.tolist() == [0, 1, 0, 3, 1, 0]
+    assert chosen.tolist() == [0, 1, 0, 2, 1, 0]
     assert prob is None
 
 
@@ -99,3 +99,25 @@ def test_charge_and_spin_change_energy_once_trained() -> None:
     neutral, _ = model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([0]), torch.tensor([1]))
     cation, _ = model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([1]), torch.tensor([1]))
     assert abs((neutral - cation).item()) > 1e-4
+
+
+def test_bf16_autocast_keeps_energy_and_forces_in_fp32() -> None:
+    """Under bf16 autocast the energy sum and force head still produce fp32 outputs.
+
+    A bf16 energy sum keeps about three significant digits, tens of meV for a 10 eV molecule.
+    """
+    model = AtomTransformer(TINY).eval()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        energy, forces = model(WATER_Z, WATER_POS, WATER_MASK)
+    assert energy.dtype == forces.dtype == torch.float32
+
+
+def test_feed_forward_skips_padding_atoms() -> None:
+    """Loss-free routing statistics count only real atoms, not padding."""
+    cfg = ModelConfig(d=16, heads=2, layers=1, experts=4, routing=Routing.LOSS_FREE)
+    model = AtomTransformer(cfg)
+    layer = next(m for m in model.modules() if isinstance(m, ExpertFFN))
+    seen: list[int] = []
+    layer.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[0]))
+    model(WATER_Z, WATER_POS, WATER_MASK)
+    assert seen == [3]

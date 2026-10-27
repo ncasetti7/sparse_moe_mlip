@@ -1,16 +1,17 @@
 """Tests for the training schedule, loss, and loop."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 from pytest import approx, fixture
 
-from sparse_moe_mlip.data.packed import Structure, write_packed
-from sparse_moe_mlip.train.config import RunConfig, Schedule
+from sparse_moe_mlip.data.packed import Batch, PackedDataset, Structure, write_packed
+from sparse_moe_mlip.train.config import Loss, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
 from sparse_moe_mlip.train.schedule import lr_multiplier
-from sparse_moe_mlip.train.trainer import Trainer, random_rotations
+from sparse_moe_mlip.train.trainer import Trainer, loss_terms, random_rotations
 
 CPU = Context(rank=0, world=1, local_rank=0, device=torch.device("cpu"))
 
@@ -46,18 +47,34 @@ def data(tmp_path_factory) -> Path:
     return root
 
 
-def _config(data: Path, out: Path, epochs: int, schedule: Schedule = Schedule.COSINE) -> RunConfig:
+def _config(
+    data: Path,
+    out: Path,
+    epochs: int,
+    schedule: Schedule = Schedule.COSINE,
+    *,
+    global_batch: int = 16,
+    micro_batch: int = 16,
+    warmup: float = 0.1,
+) -> RunConfig:
     return RunConfig.model_validate(
         {
             "model": {"d": 32, "heads": 2, "layers": 2, "experts": 4, "charge_spin": False},
             "data": {
                 "train": data / "train",
-                "val": data / "val",
-                "batch_size": 16,
+                "val": {"val": data / "val"},
+                "global_batch_size": global_batch,
+                "micro_batch_size": micro_batch,
+                "bucket": None,
                 "rotate": False,
                 "workers": 0,
             },
-            "optim": {"lr": 3e-3, "epochs": epochs, "warmup_epochs": 0.5, "schedule": schedule},
+            "optim": {
+                "lr": 3e-3,
+                "epochs": epochs,
+                "warmup_fraction": warmup,
+                "schedule": schedule,
+            },
             "run": {"out_dir": out, "precision": "fp32"},
         }
     )
@@ -97,15 +114,77 @@ def test_training_reduces_validation_energy_error(data: Path, tmp_path: Path) ->
 def test_resumed_run_matches_uninterrupted_run(data: Path, tmp_path: Path) -> None:
     """Stopping after one epoch and resuming gives the same weights as training straight through.
 
-    Uses a constant schedule so the shorter first run sees the same learning rates.
+    Uses a constant schedule without warmup so the shorter first run sees the same learning
+    rates.
     """
-    straight = Trainer(_config(data, tmp_path / "a", 2, Schedule.CONSTANT), CPU)
+    straight = Trainer(_config(data, tmp_path / "a", 2, Schedule.CONSTANT, warmup=0), CPU)
     straight.fit()
-    Trainer(_config(data, tmp_path / "b", 1, Schedule.CONSTANT), CPU).fit()
-    resumed = Trainer(_config(data, tmp_path / "b", 2, Schedule.CONSTANT), CPU)
+    Trainer(_config(data, tmp_path / "b", 1, Schedule.CONSTANT, warmup=0), CPU).fit()
+    resumed = Trainer(_config(data, tmp_path / "b", 2, Schedule.CONSTANT, warmup=0), CPU)
     resumed.progress.done = False
     resumed.fit()
     for (name, a), b in zip(
         straight.model.state_dict().items(), resumed.model.state_dict().values(), strict=True
     ):
         assert torch.allclose(a, b, atol=1e-6), name
+
+
+def test_accumulated_step_matches_one_large_batch(data: Path, tmp_path: Path) -> None:
+    """Accumulating two micro-batches gives the same step loss and gradients as one batch.
+
+    Gradients rather than weights are compared: Adam turns float noise in gradients that are
+    exactly zero (attention key biases) into full-size updates.
+    """
+    grads = []
+    for name, micro in (("whole", 32), ("split", 16)):
+        torch.manual_seed(0)
+        trainer = Trainer(
+            _config(data, tmp_path / name, 1, global_batch=32, micro_batch=micro), CPU
+        )
+        index_batches, step_atoms = trainer._epoch_plan(0)
+        batches = iter([trainer.train_ds.batch(b, trainer.train_offset) for b in index_batches])
+        stats = trainer._train_step(batches, float(step_atoms[0]))
+        grads.append(
+            (stats, [p.grad.clone() for p in trainer.model.parameters() if p.grad is not None])
+        )
+    (stats_a, grads_a), (stats_b, grads_b) = grads
+    assert torch.allclose(stats_a, stats_b)
+    for a, b in zip(grads_a, grads_b, strict=True):
+        assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_loss_shares_add_up_to_step_loss() -> None:
+    """Per-micro-batch loss shares sum to the loss of the combined batch."""
+    rng = np.random.default_rng(1)
+    with TemporaryDirectory() as tmp:
+        mols = [_spring_molecule(rng, n) for n in (3, 8, 4, 6)]
+        write_packed(Path(tmp) / "ds", mols)
+        ds = PackedDataset(Path(tmp) / "ds")
+        parts = [ds.batch([0, 1]), ds.batch([2, 3])]
+        whole = ds.batch(range(4))
+        atoms = float(ds.natoms.sum())
+
+        def share(b: Batch) -> float:
+            pred_e = torch.zeros_like(b.energy)
+            pred_f = torch.zeros_like(b.forces)
+            loss, _ = loss_terms(
+                b, pred_e, pred_f, loss=Loss.MAE, energy_weight=1, atoms=atoms, molecules=4
+            )
+            return float(loss)
+
+        assert sum(share(b) for b in parts) == approx(share(whole))
+
+
+def test_l2mae_uses_error_vector_length() -> None:
+    """The L2MAE force term averages each real atom's error-vector length."""
+    rng = np.random.default_rng(2)
+    with TemporaryDirectory() as tmp:
+        write_packed(Path(tmp) / "ds", [_spring_molecule(rng, n) for n in (2, 3)])
+        batch = PackedDataset(Path(tmp) / "ds").batch([0, 1])
+    pred = batch.forces.clone()
+    pred[0, 0] += torch.tensor([3.0, 4.0, 0.0])
+    pred[1, 2] += torch.tensor([0.0, 0.0, 2.0])
+    loss, _ = loss_terms(
+        batch, batch.energy, pred, loss=Loss.L2MAE, energy_weight=1, atoms=5, molecules=2
+    )
+    assert float(loss) == approx((5 + 2) / 5)

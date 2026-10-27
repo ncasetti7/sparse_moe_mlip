@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from ase_db_backends.aselmdb import LMDBDatabase
 
-from sparse_moe_mlip.data.packed import Structure, write_packed
+from sparse_moe_mlip.data.packed import UNKNOWN_SOURCE, Structure, write_packed
 
 
 def _open(shard: Path) -> LMDBDatabase:
@@ -21,8 +21,8 @@ def _open(shard: Path) -> LMDBDatabase:
 def read_shard(shard: Path, rows: Sequence[int] | None = None) -> Iterator[Structure]:
     """Read molecules from one ASE-LMDB shard.
 
-    Charge and spin are read from each row's data, where OMol25 stores them; molecules without
-    them are taken to be neutral singlets.
+    Charge, spin, and source subset (`data_id`) are read from each row's data, where OMol25
+    stores them; molecules without them are taken to be neutral singlets of unknown source.
 
     Args:
         shard: `.aselmdb` file
@@ -43,6 +43,7 @@ def read_shard(shard: Path, rows: Sequence[int] | None = None) -> Iterator[Struc
             energy=float(atoms.get_potential_energy()),
             charge=int(data.get("charge", 0)),
             spin=int(data.get("spin", 1)),
+            source=str(data.get("data_id", UNKNOWN_SOURCE)),
         )
 
 

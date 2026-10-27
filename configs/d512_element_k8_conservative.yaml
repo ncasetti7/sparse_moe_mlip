@@ -5,13 +5,15 @@ model:
   direct_forces: false
 data:
   train: ${SMM_DATA}/omol4m/train
-  val: ${SMM_DATA}/omol4m/val
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
   reference: ${SMM_RUNS}/d512_element_k8/reference.json
-  batch_size: 64
+  global_batch_size: 2048
+  micro_batch_size: 64
 optim:
   lr: 3e-5
   epochs: 20
-  warmup_epochs: 0.5
+  warmup_fraction: 0.05
   schedule: cosine
 run:
   out_dir: ${SMM_RUNS}/d512_element_k8_conservative
