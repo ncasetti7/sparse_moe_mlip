@@ -101,6 +101,20 @@ def test_charge_and_spin_change_energy_once_trained() -> None:
     assert abs((neutral - cation).item()) > 1e-4
 
 
+def test_every_omol_charge_and_spin_has_its_own_embedding() -> None:
+    """The extreme OMol25 states (charge ±10, multiplicity 11) are not clamped onto neighbors."""
+    torch.manual_seed(0)
+    model = AtomTransformer(TINY).eval()
+    with torch.no_grad():
+        model.charge_embed.weight.normal_()
+        model.spin_embed.weight.normal_()
+    energies = [
+        model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([q]), torch.tensor([s]))[0].item()
+        for q, s in ((-10, 1), (-9, 1), (9, 1), (10, 1), (0, 10), (0, 11))
+    ]
+    assert len({round(e, 6) for e in energies}) == len(energies)
+
+
 def test_bf16_autocast_keeps_energy_and_forces_in_fp32() -> None:
     """Under bf16 autocast the energy sum and force head still produce fp32 outputs.
 

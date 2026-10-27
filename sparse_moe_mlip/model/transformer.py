@@ -12,7 +12,8 @@ from torch.nn.functional import scaled_dot_product_attention
 from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Routing
 
 MAX_ABS_CHARGE = 10
-MAX_SPIN = 10
+# OMol25 spin multiplicities reach 11 (ten unpaired electrons).
+MAX_SPIN = 11
 EXPERT_PARAMS = ("W1", "b1", "W2", "b2")
 
 
