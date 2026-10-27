@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import torch
 from torch import Tensor
 
-from sparse_moe_mlip.model import AtomTransformer, Backend, ModelConfig
+from sparse_moe_mlip.model import AtomTransformer, ModelConfig
 
 PRODUCTION = ModelConfig(d=2048, heads=8, layers=6, experts=8, ffn_mult=4)
 OMOL_4M = 3_960_000
@@ -161,4 +161,4 @@ def dense_equivalent(cfg: ModelConfig) -> ModelConfig:
         >>> dense_equivalent(ModelConfig(experts=8, ffn_mult=4)).ffn_mult
         32
     """
-    return replace(cfg, experts=1, ffn_mult=cfg.ffn_mult * cfg.experts, backend=Backend.AUTO)
+    return replace(cfg, experts=1, ffn_mult=cfg.ffn_mult * cfg.experts)

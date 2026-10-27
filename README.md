@@ -22,8 +22,8 @@ parameters grow with the number of experts while the cost per atom stays that of
 | `rocm` | ROCm 7.2 | AMD GPUs (AMD HPC Fund cluster) |
 
 ```sh
-pixi install -e dev      # or -e cuda / -e rocm on a GPU cluster
-pixi run test
+pixi install --frozen -e dev      # or -e cuda / -e rocm on a GPU cluster
+pixi run --frozen test
 ```
 
 ## Data
@@ -33,8 +33,8 @@ per-molecule arrays (energy, charge, spin) with offsets, memory-mapped at load t
 OMol25 `.aselmdb` shards once:
 
 ```sh
-pixi run -e dev smm-convert /path/to/shards /path/to/packed/train
-pixi run -e dev smm-convert /path/to/shards /path/to/packed/val --selection val_indices.npy
+pixi run --frozen -e dev smm-convert /path/to/shards /path/to/packed/train
+pixi run --frozen -e dev smm-convert /path/to/shards /path/to/packed/val --selection val_indices.npy
 ```
 
 ## Training
@@ -43,10 +43,10 @@ Each run is one YAML file in [configs](configs). Paths may use `${SMM_DATA}` and
 
 ```sh
 export SMM_DATA=/path/to/packed SMM_RUNS=/path/to/runs
-pixi run -e cuda smm train configs/d512_element_k8.yaml                   # one GPU
-pixi run -e cuda torchrun --standalone --nproc-per-node=2 \
+pixi run --frozen -e cuda smm train configs/d512_element_k8.yaml                   # one GPU
+pixi run --frozen -e cuda torchrun --standalone --nproc-per-node=2 \
     -m sparse_moe_mlip train configs/d2048_element_k8.yaml                 # several GPUs
-pixi run -e cuda smm eval configs/d512_element_k8.yaml $SMM_RUNS/d512_element_k8/best.pt
+pixi run --frozen -e cuda smm eval configs/d512_element_k8.yaml $SMM_RUNS/d512_element_k8/best.pt
 ```
 
 Runs write `config.yaml`, `reference.json`, `metrics.csv`, TensorBoard logs, `last.pt` and

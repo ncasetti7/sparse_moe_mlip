@@ -4,7 +4,7 @@ import torch
 from numpy.testing import assert_allclose
 from pytest import mark
 
-from sparse_moe_mlip.model import AtomTransformer, Backend, ModelConfig, Routing
+from sparse_moe_mlip.model import AtomTransformer, ModelConfig, Routing
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN
 
@@ -28,9 +28,7 @@ def test_loop_dispatch_matches_per_token_experts() -> None:
     layer = ExpertFFN(8, 16, 4)
     x = torch.randn(11, 8)
     assign = torch.tensor([3, 0, 0, 2, 3, 1, 1, 3, 0, 2, 2])
-    out = expert_ffn(
-        x, assign, w1=layer.W1, b1=layer.b1, w2=layer.W2, b2=layer.b2, backend=Backend.LOOP
-    )
+    out = expert_ffn(x, assign, w1=layer.W1, b1=layer.b1, w2=layer.W2, b2=layer.b2)
     assert_allclose(out.detach(), _per_token_reference(x, assign, layer).detach(), rtol=1e-5)
 
 

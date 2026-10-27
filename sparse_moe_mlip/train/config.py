@@ -8,7 +8,7 @@ from typing import Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from sparse_moe_mlip.model import Backend, ModelConfig, Routing
+from sparse_moe_mlip.model import ModelConfig, Routing
 
 
 class Schedule(StrEnum):
@@ -42,7 +42,6 @@ class ModelSection(_Strict):
     num_elements: int = 100
     charge_spin: bool = True
     direct_forces: bool = True
-    backend: Backend = Backend.AUTO
 
     def build(self) -> ModelConfig:
         """Convert to the model's configuration.

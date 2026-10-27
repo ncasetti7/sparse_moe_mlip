@@ -15,10 +15,10 @@ hours=$(awk -v d="$days" -v h="${parts[0]}" -v m="${parts[1]}" -v s="${parts[2]}
     'BEGIN { print 24*d + h + m/60 + s/3600 - g }')
 
 echo "[smm] $(hostname) job $SLURM_JOB_ID: $NPROC GPU(s), $hours h budget, $SMM_CONFIG"
-pixi run -e "$PIXI_ENV" torchrun --standalone --nproc-per-node="$NPROC" \
+pixi run --frozen -e "$PIXI_ENV" torchrun --standalone --nproc-per-node="$NPROC" \
     -m sparse_moe_mlip train "$SMM_CONFIG" --max-hours "$hours"
 
-if pixi run -e "$PIXI_ENV" smm status "$SMM_CONFIG"; then
+if pixi run --frozen -e "$PIXI_ENV" smm status "$SMM_CONFIG"; then
     echo "[smm] run finished"
 else
     extra=${SMM_EXTRA//;/,}  # submit.sh swaps commas, which sbatch --export would split on
