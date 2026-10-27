@@ -173,3 +173,18 @@ def test_loss_shares_add_up_to_step_loss() -> None:
             return float(loss)
 
         assert sum(share(b) for b in parts) == approx(share(whole))
+
+
+def test_l2mae_uses_error_vector_length() -> None:
+    """The L2MAE force term averages each real atom's error-vector length."""
+    rng = np.random.default_rng(2)
+    with TemporaryDirectory() as tmp:
+        write_packed(Path(tmp) / "ds", [_spring_molecule(rng, n) for n in (2, 3)])
+        batch = PackedDataset(Path(tmp) / "ds").batch([0, 1])
+    pred = batch.forces.clone()
+    pred[0, 0] += torch.tensor([3.0, 4.0, 0.0])
+    pred[1, 2] += torch.tensor([0.0, 0.0, 2.0])
+    loss, _ = loss_terms(
+        batch, batch.energy, pred, loss=Loss.L2MAE, energy_weight=1, atoms=5, molecules=2
+    )
+    assert float(loss) == approx((5 + 2) / 5)

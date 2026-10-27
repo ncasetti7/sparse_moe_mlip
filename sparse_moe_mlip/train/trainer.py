@@ -91,11 +91,12 @@ def loss_terms(
 ) -> tuple[Tensor, Tensor]:
     """Compute one micro-batch's share of an optimizer step's loss.
 
-    Forces use the error per force component (MAE) or the squared error per atom (MSE);
-    energies use the error of the energy per atom, so large molecules do not dominate the energy
-    term. Error sums are divided by the atoms and molecules of the whole optimizer step, across
-    every micro-batch and GPU, so the shares add up to the step's loss no matter how unevenly
-    size bucketing splits atoms between micro-batches.
+    Forces use the length of each atom's error vector (L2MAE), the error per force component
+    (MAE), or the squared error per atom (MSE); energies use the absolute (L2MAE, MAE) or squared
+    (MSE) error of the energy per atom, so large molecules do not dominate the energy term.
+    Error sums are divided by the atoms and molecules of the whole optimizer step, across every
+    micro-batch and GPU, so the shares add up to the step's loss no matter how unevenly size
+    bucketing splits atoms between micro-batches.
 
     Args:
         batch: reference batch
@@ -115,6 +116,9 @@ def loss_terms(
     diff = (forces.float() - batch.forces) * batch.mask[..., None]
     e_diff = (energy.float() - batch.energy) / batch.natoms
     match loss:
+        case Loss.L2MAE:
+            force_term = diff[batch.mask].norm(dim=-1).sum() / atoms
+            energy_term = e_diff.abs().sum() / molecules
         case Loss.MAE:
             force_term = diff.abs().sum() / (3 * atoms)
             energy_term = e_diff.abs().sum() / molecules

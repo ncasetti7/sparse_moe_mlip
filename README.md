@@ -46,11 +46,12 @@ training reflects the full one; report final numbers on the full validation set.
 ## Training
 
 Each run is one YAML file in [configs](configs). Paths may use `${SMM_DATA}` and `${SMM_RUNS}`.
-Defaults follow the graph-free transformer recipe (Kreiman et al., arXiv 2510.02259): MAE loss
-on forces and per-atom energy, 2048 molecules per optimizer step accumulated over per-GPU
-micro-batches, AdamW with weight decay 1e-3, cosine decay after 10% warmup, gradient clipping
-at 100. Micro-batches hold molecules of similar size to reduce padding. `data.val` maps names
-to validation sets; the first one selects `best.pt`.
+Defaults follow the graph-free transformer recipe (Kreiman et al., arXiv 2510.02259), except
+the force loss: the length of each atom's force-error vector (`l2mae`, as in eSEN and UMA), plus
+the per-atom energy MAE. Each optimizer step averages 2048 molecules, accumulated over per-GPU
+micro-batches of similar-sized molecules to reduce padding. AdamW with weight decay 1e-3,
+cosine decay after 10% warmup, gradient clipping at 100. `data.val` maps names to validation
+sets; the first one selects `best.pt`.
 
 ```sh
 export SMM_DATA=/path/to/packed SMM_RUNS=/path/to/runs

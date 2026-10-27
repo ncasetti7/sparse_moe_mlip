@@ -22,6 +22,7 @@ class Schedule(StrEnum):
 class Loss(StrEnum):
     """Error measures for the training loss."""
 
+    L2MAE = "l2mae"
     MAE = "mae"
     MSE = "mse"
 
@@ -112,7 +113,8 @@ class DataSection(_Strict):
 class OptimSection(_Strict):
     """Optimizer, loss, and learning-rate schedule.
 
-    Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259).
+    Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259),
+    except the force loss, which is the per-atom error-vector length used by eSEN and UMA.
     """
 
     lr: float = 3e-4
@@ -123,7 +125,7 @@ class OptimSection(_Strict):
     min_lr_mult: float = 0.05
     decay_fraction: float = 0.2
     grad_clip: float = 100
-    loss: Loss = Loss.MAE
+    loss: Loss = Loss.L2MAE
     energy_weight: float = 1
 
 
