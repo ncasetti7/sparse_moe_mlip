@@ -1,0 +1,17 @@
+# Learned loss-free routing, 8 experts (1.7B total, 311M active).
+model:
+  d: 2048
+  experts: 8
+  routing: loss_free
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  global_batch_size: 2048
+  micro_batch_size: 64
+optim:
+  lr: 1e-4  # placeholder until the d2048 learning-rate sweep
+  epochs: 100
+run:
+  out_dir: ${SMM_RUNS}/d2048_lossfree_k8

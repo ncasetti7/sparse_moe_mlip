@@ -1,3 +1,4 @@
+# Dense baseline with the active parameters of the K8 models (311M).
 model:
   d: 2048
   experts: 1
@@ -5,11 +6,11 @@ data:
   train: ${SMM_DATA}/omol4m/train
   val:
     val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
   global_batch_size: 2048
   micro_batch_size: 64
 optim:
-  lr: 1e-4  # placeholder until the d2048 learning-rate pilot
+  lr: 1e-4  # placeholder until the d2048 learning-rate sweep
   epochs: 100
-  schedule: cosine
 run:
   out_dir: ${SMM_RUNS}/d2048_dense
