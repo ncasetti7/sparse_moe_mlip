@@ -1,6 +1,7 @@
 # Dense ceiling with the total parameters of the K8 models (1.7B).
 model:
   d: 2048
+  heads: 16
   experts: 1
   ffn_mult: 32
 data:

@@ -1,0 +1,21 @@
+# Shape pilot, Current model: classic block, per-atom charge/spin embeddings.
+# Batch 512 so the early force plateau does not dominate a five-epoch run.
+model:
+  d: 512
+  heads: 8
+  layers: 6
+  experts: 8
+  routing: element
+  block: classic
+  charge_spin: embed
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  global_batch_size: 512
+optim:
+  lr: 3e-4
+  epochs: 5
+run:
+  out_dir: ${SMM_RUNS}/pilot/shape/d512_classic_l6

@@ -59,7 +59,7 @@ def _config(
 ) -> RunConfig:
     return RunConfig.model_validate(
         {
-            "model": {"d": 32, "heads": 2, "layers": 2, "experts": 4, "charge_spin": False},
+            "model": {"d": 32, "heads": 2, "layers": 2, "experts": 4, "charge_spin": "none"},
             "data": {
                 "train": data / "train",
                 "val": {"val": data / "val"},
@@ -131,6 +131,20 @@ def test_resumed_run_matches_uninterrupted_run(data: Path, tmp_path: Path) -> No
         assert torch.allclose(a, b, atol=1e-6), name
 
 
+def test_resumed_run_drops_log_rows_after_checkpoint(data: Path, tmp_path: Path) -> None:
+    """Rows logged after the last checkpoint are dropped on resume instead of repeated."""
+    out = tmp_path / "run"
+    Trainer(_config(data, out, 1), CPU).fit()
+    lines = (out / "steps.csv").read_text().splitlines()
+    (out / "steps.csv").write_text(
+        "\n".join([*lines, lines[-1].replace(lines[-1].split(",")[0], "999", 1)]) + "\n"
+    )
+    Trainer(_config(data, out, 1), CPU)
+    steps = [row.split(",")[0] for row in (out / "steps.csv").read_text().splitlines()[1:]]
+    assert len(steps) == len(set(steps)) == len(lines) - 1
+    assert "999" not in steps
+
+
 def test_accumulated_step_matches_one_large_batch(data: Path, tmp_path: Path) -> None:
     """Accumulating two micro-batches gives the same step loss and gradients as one batch.
 
@@ -190,3 +204,24 @@ def test_l2mae_uses_error_vector_length() -> None:
         batch, batch.energy, pred, loss=Loss.L2MAE, energy_weight=1, atoms=5, molecules=2
     )
     assert float(loss) == approx((5 + 2) / 5)
+
+
+def test_loss_spike_restarts_from_checkpoint_at_half_learning_rate(
+    data: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """A non-finite step loss reloads the last checkpoint and halves the learning rate."""
+    trainer = Trainer(_config(data, tmp_path / "run", epochs=2), CPU)
+    step = Trainer._train_step
+    calls = []
+
+    def spiking_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        calls.append(self.progress.step)
+        return stats * float("nan") if len(calls) == 3 else stats
+
+    monkeypatch.setattr(Trainer, "_train_step", spiking_step)
+    progress = trainer.fit()
+    assert progress.done
+    assert progress.restarts == 1
+    assert progress.lr_scale == approx(0.5)
+    assert trainer.opt.param_groups[0]["lr"] <= 0.5 * 3e-3

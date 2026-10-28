@@ -1,0 +1,19 @@
+# Shape pilot, LLaMA-style block, twice the depth (about twice the cost).
+# Batch 512 so the early force plateau does not dominate a five-epoch run.
+model:
+  d: 512
+  heads: 4
+  layers: 12
+  experts: 8
+  routing: element
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  global_batch_size: 512
+optim:
+  lr: 3e-4
+  epochs: 5
+run:
+  out_dir: ${SMM_RUNS}/pilot/shape/d512_llama_l12

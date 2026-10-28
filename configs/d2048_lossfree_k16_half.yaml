@@ -1,6 +1,7 @@
 # Learned loss-free routing, 16 half-width experts at the K8 total size (1.7B total).
 model:
   d: 2048
+  heads: 16
   experts: 16
   ffn_mult: 2
   routing: loss_free

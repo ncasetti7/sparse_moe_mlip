@@ -79,15 +79,38 @@ def element_to_expert(
     return table
 
 
+def swiglu_hidden(d_ff: int) -> int:
+    """Return the SwiGLU hidden width with the parameters of a SiLU layer `d_ff` wide.
+
+    SwiGLU has three weight matrices instead of two, so its hidden width is two thirds of
+    `d_ff`, rounded to a multiple of 8 so bf16 matrix multiplies stay aligned.
+
+    Args:
+        d_ff: hidden width of the equivalent SiLU layer
+
+    Returns:
+        SwiGLU hidden width
+
+    Examples:
+        >>> swiglu_hidden(4 * 2048), swiglu_hidden(32)
+        (5464, 24)
+    """
+    return max(1, round(2 * d_ff / 3 / 8)) * 8
+
+
 class ExpertFFN(nn.Module):
     """Feed-forward layer split into experts, each atom evaluated by exactly one.
 
-    With one expert this is an ordinary dense feed-forward layer. Loss-free routing scores
+    Experts are two-layer SiLU networks with biases, or bias-free SwiGLU networks with the
+    same parameter count (`gated`). With one expert this is an ordinary dense feed-forward
+    layer. Loss-free routing scores
     experts with a linear gate and adds a balancing bias before choosing the top expert; the
     bias is nudged toward equal loads during training and frozen at inference, and the output
     is scaled by the unbiased gate probability so the gate receives gradient.
     """
 
+    b1: nn.Parameter | None
+    b2: nn.Parameter | None
     z2e: Tensor
     ebias: Tensor
     load_ema: Tensor
@@ -103,6 +126,7 @@ class ExpertFFN(nn.Module):
         num_elements: int = 100,
         bias_rate: float = 1e-3,
         load_decay: float = 0.98,
+        gated: bool = False,
     ) -> None:
         """Initialize expert weights and the router.
 
@@ -115,16 +139,25 @@ class ExpertFFN(nn.Module):
             num_elements: size of the atomic-number vocabulary
             bias_rate: step size of the loss-free balancing bias
             load_decay: decay of the running expert-load average
+            gated: bias-free SwiGLU experts instead of SiLU experts with biases
         """
         super().__init__()
         self.num_experts = num_experts
         self.routing = Routing(routing)
         self.bias_rate = bias_rate
         self.load_decay = load_decay
-        self.W1 = nn.Parameter(torch.randn(num_experts, d, d_ff) * d**-0.5)
-        self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
-        self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
-        self.b2 = nn.Parameter(torch.zeros(num_experts, d))
+        self.gated = gated
+        if gated:
+            d_ff = swiglu_hidden(d_ff)
+            self.W1 = nn.Parameter(torch.randn(num_experts, d, 2 * d_ff) * d**-0.5)
+            self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
+            self.register_parameter("b1", None)
+            self.register_parameter("b2", None)
+        else:
+            self.W1 = nn.Parameter(torch.randn(num_experts, d, d_ff) * d**-0.5)
+            self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
+            self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
+            self.b2 = nn.Parameter(torch.zeros(num_experts, d))
         self.register_buffer("z2e", element_to_expert(num_elements, num_experts, element_groups))
         if self.routing == Routing.LOSS_FREE:
             self.gate = nn.Linear(d, num_experts)
@@ -169,5 +202,7 @@ class ExpertFFN(nn.Module):
             Expert outputs, shape (tokens, d)
         """
         chosen, prob = self.assign(x, z)
-        out = expert_ffn(x, chosen, w1=self.W1, b1=self.b1, w2=self.W2, b2=self.b2)
+        out = expert_ffn(
+            x, chosen, w1=self.W1, w2=self.W2, b1=self.b1, b2=self.b2, gated=self.gated
+        )
         return out if prob is None else out * prob.to(out.dtype)
