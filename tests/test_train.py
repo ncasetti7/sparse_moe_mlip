@@ -225,3 +225,47 @@ def test_loss_spike_restarts_from_checkpoint_at_half_learning_rate(
     assert progress.restarts == 1
     assert progress.lr_scale == approx(0.5)
     assert trainer.opt.param_groups[0]["lr"] <= 0.5 * 3e-3
+
+
+def test_single_outlier_step_does_not_restart(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """One step far above the running average is an outlier batch, not a spike."""
+    monkeypatch.setattr("sparse_moe_mlip.train.trainer.SPIKE_GRACE", 0)
+    trainer = Trainer(_config(data, tmp_path / "run", epochs=2), CPU)
+    step = Trainer._train_step
+    calls = []
+
+    def outlier_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        calls.append(self.progress.step)
+        return stats * 100 if len(calls) == 4 else stats
+
+    monkeypatch.setattr(Trainer, "_train_step", outlier_step)
+    progress = trainer.fit()
+    assert progress.done
+    assert progress.restarts == 0
+
+
+def test_restart_replays_training_exactly(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """With the learning-rate cut undone, a spike restart ends at the uninterrupted weights."""
+    straight = Trainer(_config(data, tmp_path / "a", 2, Schedule.CONSTANT, warmup=0), CPU)
+    straight.fit()
+    restart, step = Trainer._restart, Trainer._train_step
+    calls = []
+
+    def keep_lr(self: Trainer) -> None:
+        restart(self)
+        self.progress.lr_scale = 1.0
+
+    def spiking_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        calls.append(self.progress.step)
+        return stats * float("nan") if len(calls) == 9 else stats
+
+    monkeypatch.setattr(Trainer, "_restart", keep_lr)
+    monkeypatch.setattr(Trainer, "_train_step", spiking_step)
+    replayed = Trainer(_config(data, tmp_path / "b", 2, Schedule.CONSTANT, warmup=0), CPU)
+    assert replayed.fit().restarts == 1
+    for (name, a), b in zip(
+        straight.model.state_dict().items(), replayed.model.state_dict().values(), strict=True
+    ):
+        assert torch.allclose(a, b, atol=1e-6), name

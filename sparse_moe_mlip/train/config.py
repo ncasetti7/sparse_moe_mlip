@@ -117,8 +117,9 @@ class OptimSection(_Strict):
     Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259),
     except the force loss, which is the per-atom error-vector length used by eSEN and UMA.
     As in that recipe, a loss spike restarts training from the last checkpoint at half the
-    learning rate: a step whose loss is not finite or exceeds `spike_factor` times the running
-    average, after a grace period, triggers it (`None` disables), at most `max_restarts` times.
+    learning rate, at most `max_restarts` times (`spike_factor: None` disables this). A spike is
+    a non-finite loss, or `spike_patience` consecutive steps above `spike_factor` times the
+    running average after a grace period; single outlier batches are common and do not count.
     """
 
     lr: float = 3e-4
@@ -132,6 +133,7 @@ class OptimSection(_Strict):
     loss: Loss = Loss.L2MAE
     energy_weight: float = 1
     spike_factor: float | None = Field(2.0, gt=1)
+    spike_patience: int = Field(20, ge=1)
     max_restarts: int = 5
 
 
