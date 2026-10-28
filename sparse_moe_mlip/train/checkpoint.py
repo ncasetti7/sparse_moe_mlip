@@ -18,6 +18,8 @@ class Progress:
         best_val: best validation force MAE so far
         best_epoch: epoch of the best validation force MAE
         done: whether training has finished
+        lr_scale: learning-rate factor, halved at each restart after a loss spike
+        restarts: restarts after loss spikes so far
     """
 
     epoch: int = 0
@@ -26,6 +28,8 @@ class Progress:
     best_val: float = float("inf")
     best_epoch: int = -1
     done: bool = False
+    lr_scale: float = 1.0
+    restarts: int = 0
 
 
 def save(path: Path, model: nn.Module, opt: torch.optim.Optimizer, progress: Progress) -> None:

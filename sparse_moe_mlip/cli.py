@@ -53,6 +53,8 @@ def _bench(args: argparse.Namespace) -> None:
             d=args.d,
             experts=experts,
             ffn_mult=args.ffn_mult,
+            layers=args.layers,
+            heads=args.heads,
             direct_forces=not args.conservative,
         )
         row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
@@ -99,6 +101,8 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--d", type=int, default=PRODUCTION.d)
     p_bench.add_argument("--experts", type=int, nargs="+", default=[PRODUCTION.experts])
     p_bench.add_argument("--ffn-mult", type=int, default=PRODUCTION.ffn_mult)
+    p_bench.add_argument("--layers", type=int, default=PRODUCTION.layers)
+    p_bench.add_argument("--heads", type=int, default=PRODUCTION.heads)
     p_bench.add_argument("--molecules", type=int, default=64)
     p_bench.add_argument("--atoms", type=int, default=128)
     p_bench.add_argument("--conservative", action="store_true")

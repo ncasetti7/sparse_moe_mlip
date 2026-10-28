@@ -8,7 +8,7 @@ from typing import Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from sparse_moe_mlip.model import ElementGroups, ModelConfig, Routing
+from sparse_moe_mlip.model import BlockStyle, ChargeSpin, ElementGroups, ModelConfig, Routing
 
 
 class Schedule(StrEnum):
@@ -49,7 +49,8 @@ class ModelSection(_Strict):
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
     num_elements: int = 100
-    charge_spin: bool = True
+    charge_spin: ChargeSpin = ChargeSpin.TOKENS
+    block: BlockStyle = BlockStyle.LLAMA
     direct_forces: bool = True
 
     def build(self) -> ModelConfig:
@@ -115,6 +116,9 @@ class OptimSection(_Strict):
 
     Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259),
     except the force loss, which is the per-atom error-vector length used by eSEN and UMA.
+    As in that recipe, a loss spike restarts training from the last checkpoint at half the
+    learning rate: a step whose loss is not finite or exceeds `spike_factor` times the running
+    average, after a grace period, triggers it (`None` disables), at most `max_restarts` times.
     """
 
     lr: float = 3e-4
@@ -127,6 +131,8 @@ class OptimSection(_Strict):
     grad_clip: float = 100
     loss: Loss = Loss.L2MAE
     energy_weight: float = 1
+    spike_factor: float | None = Field(2.0, gt=1)
+    max_restarts: int = 5
 
 
 class RunSection(_Strict):

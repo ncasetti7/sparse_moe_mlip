@@ -7,14 +7,41 @@ from enum import StrEnum
 import torch
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.functional import scaled_dot_product_attention
+from torch.nn.functional import scaled_dot_product_attention, silu
 
 from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Routing
 
 MAX_ABS_CHARGE = 10
 # OMol25 spin multiplicities reach 11 (ten unpaired electrons).
 MAX_SPIN = 11
+GLOBAL_TOKENS = 2
 EXPERT_PARAMS = ("W1", "b1", "W2", "b2")
+
+
+class BlockStyle(StrEnum):
+    """Transformer block and output-head design.
+
+    `CLASSIC` is the original model: LayerNorm, biased projections, SiLU experts, and a linear
+    energy head. `LLAMA` follows the LLaMA 2 backbone used by Kreiman et al. (arXiv
+    2510.02259): RMSNorm, bias-free projections, SwiGLU experts with the same parameter count,
+    and gated-MLP energy and force heads.
+    """
+
+    CLASSIC = "classic"
+    LLAMA = "llama"
+
+
+class ChargeSpin(StrEnum):
+    """How molecular charge and spin multiplicity enter the model.
+
+    `EMBED` adds a learned embedding per charge and per multiplicity to every atom. `TOKENS`
+    adds two tokens to the sequence whose embeddings shift linearly with charge and
+    multiplicity, the continuous encoding Kreiman et al. found stabilized training.
+    """
+
+    NONE = "none"
+    EMBED = "embed"
+    TOKENS = "tokens"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +57,8 @@ class ModelConfig:
         routing: expert assignment scheme
         element_groups: element-to-expert table for element routing
         num_elements: size of the atomic-number vocabulary
-        charge_spin: add molecular charge and spin embeddings to every atom
+        charge_spin: how molecular charge and spin multiplicity enter the model
+        block: transformer block and output-head design
         direct_forces: predict forces with a head instead of differentiating the energy
     """
 
@@ -42,7 +70,8 @@ class ModelConfig:
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
     num_elements: int = 100
-    charge_spin: bool = True
+    charge_spin: ChargeSpin = ChargeSpin.TOKENS
+    block: BlockStyle = BlockStyle.LLAMA
     direct_forces: bool = True
 
     def to_dict(self) -> dict[str, int | str | bool]:
@@ -58,6 +87,37 @@ def _full_precision(x: Tensor) -> Tensor:
     return x.float() if x.dtype in {torch.bfloat16, torch.float16} else x
 
 
+def _norm(block: BlockStyle, d: int) -> nn.Module:
+    return nn.LayerNorm(d) if block == BlockStyle.CLASSIC else nn.RMSNorm(d)
+
+
+class GatedMLP(nn.Module):
+    """SwiGLU output head: a gated hidden layer as wide as the input, then a linear readout."""
+
+    def __init__(self, d: int, out: int) -> None:
+        """Initialize the gated hidden layer and the readout.
+
+        Args:
+            d: input width, also the hidden width
+            out: output width
+        """
+        super().__init__()
+        self.hidden = nn.Linear(d, 2 * d, bias=False)
+        self.readout = nn.Linear(d, out)
+
+    def forward(self, x: Tensor) -> Tensor:  # ty: ignore[invalid-mutable-override]
+        """Apply the head.
+
+        Args:
+            x: features, shape (..., d)
+
+        Returns:
+            Outputs, shape (..., out)
+        """
+        gate, value = self.hidden(x).chunk(2, dim=-1)
+        return self.readout(silu(gate) * value)
+
+
 class Block(nn.Module):
     """Pre-norm transformer block: all-atom attention, then the expert feed-forward layer."""
 
@@ -69,10 +129,11 @@ class Block(nn.Module):
         """
         super().__init__()
         self.heads = cfg.heads
-        self.n1 = nn.LayerNorm(cfg.d)
-        self.n2 = nn.LayerNorm(cfg.d)
-        self.qkv = nn.Linear(cfg.d, 3 * cfg.d)
-        self.o = nn.Linear(cfg.d, cfg.d)
+        bias = cfg.block == BlockStyle.CLASSIC
+        self.n1 = _norm(cfg.block, cfg.d)
+        self.n2 = _norm(cfg.block, cfg.d)
+        self.qkv = nn.Linear(cfg.d, 3 * cfg.d, bias=bias)
+        self.o = nn.Linear(cfg.d, cfg.d, bias=bias)
         self.ffn = ExpertFFN(
             cfg.d,
             cfg.ffn_mult * cfg.d,
@@ -80,6 +141,7 @@ class Block(nn.Module):
             routing=cfg.routing,
             element_groups=cfg.element_groups,
             num_elements=cfg.num_elements,
+            gated=cfg.block == BlockStyle.LLAMA,
         )
 
     def forward(  # ty: ignore[invalid-mutable-override]
@@ -89,9 +151,9 @@ class Block(nn.Module):
 
         Args:
             x: atom features, shape (batch, atoms, d)
-            mask: True for real atoms, shape (batch, atoms)
+            mask: True for real tokens, shape (batch, atoms)
             key_mask: attention mask over keys, shape (batch, 1, atoms, atoms)
-            z: atomic numbers, shape (batch, atoms)
+            z: atomic numbers (0 for global tokens and padding), shape (batch, atoms)
 
         Returns:
             Updated atom features (padding rows receive no feed-forward update)
@@ -116,7 +178,8 @@ class AtomTransformer(nn.Module):
     """Graph-free transformer MLIP: each atom is a token, attention spans the whole molecule.
 
     Atom tokens are an element embedding plus a learned map of molecule-centered Cartesian
-    coordinates, optionally plus charge and spin embeddings shared by all atoms of a molecule.
+    coordinates. Charge and spin either add embeddings to every atom or enter as two global
+    tokens that every atom can attend to; under element routing the global tokens use expert 0.
     Rotational symmetry is not built in. Energy is a sum of per-atom energies; forces come from
     a direct head or from the negative energy gradient.
     """
@@ -131,18 +194,27 @@ class AtomTransformer(nn.Module):
         self.cfg = cfg
         self.embed = nn.Embedding(cfg.num_elements, cfg.d, padding_idx=0)
         self.coord = nn.Sequential(nn.Linear(3, cfg.d), nn.SiLU(), nn.Linear(cfg.d, cfg.d))
-        if cfg.charge_spin:
-            self.charge_embed = nn.Embedding(2 * MAX_ABS_CHARGE + 1, cfg.d)
-            self.spin_embed = nn.Embedding(MAX_SPIN + 1, cfg.d)
-            nn.init.zeros_(self.charge_embed.weight)
-            nn.init.zeros_(self.spin_embed.weight)
+        match cfg.charge_spin:
+            case ChargeSpin.EMBED:
+                self.charge_embed = nn.Embedding(2 * MAX_ABS_CHARGE + 1, cfg.d)
+                self.spin_embed = nn.Embedding(MAX_SPIN + 1, cfg.d)
+                nn.init.zeros_(self.charge_embed.weight)
+                nn.init.zeros_(self.spin_embed.weight)
+            case ChargeSpin.TOKENS:
+                self.charge_token = nn.Parameter(torch.randn(cfg.d))
+                self.spin_token = nn.Parameter(torch.randn(cfg.d))
+                self.charge_value = nn.Linear(1, cfg.d, bias=False)
+                self.spin_value = nn.Linear(1, cfg.d, bias=False)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.layers))
-        self.enorm = nn.LayerNorm(cfg.d)
-        self.energy_head = nn.Linear(cfg.d, 1)
+        self.enorm = _norm(cfg.block, cfg.d)
+        if cfg.block == BlockStyle.CLASSIC:
+            self.energy_head: nn.Module = nn.Linear(cfg.d, 1)
+            force_layers = [nn.Linear(cfg.d, cfg.d), nn.SiLU(), nn.Linear(cfg.d, 3)]
+        else:
+            self.energy_head = GatedMLP(cfg.d, 1)
+            force_layers = [GatedMLP(cfg.d, 3)]
         if cfg.direct_forces:
-            self.force_head = nn.Sequential(
-                nn.LayerNorm(cfg.d), nn.Linear(cfg.d, cfg.d), nn.SiLU(), nn.Linear(cfg.d, 3)
-            )
+            self.force_head = nn.Sequential(_norm(cfg.block, cfg.d), *force_layers)
 
     def _features(
         self, z: Tensor, pos: Tensor, mask: Tensor, charge: Tensor | None, spin: Tensor | None
@@ -150,16 +222,34 @@ class AtomTransformer(nn.Module):
         m = mask[..., None].to(pos.dtype)
         center = (pos * m).sum(1, keepdim=True) / m.sum(1, keepdim=True).clamp(min=1)
         x = self.embed(z) + self.coord((pos - center) * m)
-        if self.cfg.charge_spin and charge is not None and spin is not None:
+        tokens = self.cfg.charge_spin == ChargeSpin.TOKENS
+        if self.cfg.charge_spin == ChargeSpin.EMBED and charge is not None and spin is not None:
             q = (charge.clamp(-MAX_ABS_CHARGE, MAX_ABS_CHARGE) + MAX_ABS_CHARGE).long()
             x = (
                 x
                 + (self.charge_embed(q) + self.spin_embed(spin.clamp(0, MAX_SPIN).long()))[:, None]
             )
+        if tokens:
+            x = torch.cat([self._global_tokens(x, charge, spin), x], dim=1)
+            mask = torch.cat([mask.new_ones(mask.shape[0], GLOBAL_TOKENS), mask], dim=1)
+            z = torch.cat([z.new_zeros(z.shape[0], GLOBAL_TOKENS), z], dim=1)
         key_mask = mask[:, None, None, :].expand(-1, 1, mask.shape[1], -1)
         for blk in self.blocks:
             x = blk(x, mask, key_mask, z)
-        return x
+        return x[:, GLOBAL_TOKENS:] if tokens else x
+
+    def _global_tokens(self, x: Tensor, charge: Tensor | None, spin: Tensor | None) -> Tensor:
+        """Build the charge and spin tokens; missing values mean a neutral singlet.
+
+        Charge is scaled by `MAX_ABS_CHARGE` and multiplicity minus one by `MAX_SPIN - 1`, so
+        the extreme OMol25 states sit at magnitude 1.
+        """
+        b = x.shape[0]
+        q = x.new_zeros(b) if charge is None else charge.to(x.dtype)
+        s = x.new_ones(b) if spin is None else spin.to(x.dtype)
+        q_tok = self.charge_token + self.charge_value((q / MAX_ABS_CHARGE)[:, None])
+        s_tok = self.spin_token + self.spin_value(((s - 1) / (MAX_SPIN - 1))[:, None])
+        return torch.stack([q_tok, s_tok], dim=1).to(x.dtype)
 
     def _energy(self, x: Tensor, mask: Tensor) -> Tensor:
         with torch.autocast(x.device.type, enabled=False):

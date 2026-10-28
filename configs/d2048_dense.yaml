@@ -1,6 +1,7 @@
 # Dense baseline with the active parameters of the K8 models (311M).
 model:
   d: 2048
+  heads: 16
   experts: 1
 data:
   train: ${SMM_DATA}/omol4m/train

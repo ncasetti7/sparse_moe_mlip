@@ -1,20 +1,31 @@
 """Tests for the transformer MLIP and its expert layers."""
 
+from dataclasses import replace
+
 import torch
 from numpy.testing import assert_allclose
 from pytest import mark
 
-from sparse_moe_mlip.model import AtomTransformer, ModelConfig, Routing
+from sparse_moe_mlip.model import AtomTransformer, BlockStyle, ChargeSpin, ModelConfig, Routing
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
+EMBED = replace(TINY, charge_spin=ChargeSpin.EMBED)
+VARIANTS = [
+    TINY,
+    EMBED,
+    replace(TINY, block=BlockStyle.CLASSIC, charge_spin=ChargeSpin.EMBED),
+    replace(TINY, charge_spin=ChargeSpin.NONE),
+]
 WATER_Z = torch.tensor([[8, 1, 1, 0]])
 WATER_POS = torch.tensor([[[0.0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0], [0, 0, 0]]])
 WATER_MASK = WATER_Z > 0
 
 
 def _per_token_reference(x: torch.Tensor, assign: torch.Tensor, layer: ExpertFFN) -> torch.Tensor:
+    assert layer.b1 is not None
+    assert layer.b2 is not None
     rows = [
         torch.nn.functional.silu(x[i] @ layer.W1[k] + layer.b1[k]) @ layer.W2[k] + layer.b2[k]
         for i, k in enumerate(assign.tolist())
@@ -30,6 +41,40 @@ def test_loop_dispatch_matches_per_token_experts() -> None:
     assign = torch.tensor([3, 0, 0, 2, 3, 1, 1, 3, 0, 2, 2])
     out = expert_ffn(x, assign, w1=layer.W1, b1=layer.b1, w2=layer.W2, b2=layer.b2)
     assert_allclose(out.detach(), _per_token_reference(x, assign, layer).detach(), rtol=1e-5)
+
+
+def test_gated_dispatch_matches_per_token_swiglu() -> None:
+    """Gated dispatch applies each token's SwiGLU expert: SiLU of the gate half times the value."""
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4, gated=True)
+    x = torch.randn(9, 8)
+    assign = torch.tensor([1, 0, 3, 3, 2, 0, 1, 1, 2])
+    out = expert_ffn(x, assign, w1=layer.W1, w2=layer.W2, gated=True)
+    rows = []
+    for i, k in enumerate(assign.tolist()):
+        gate, value = (x[i] @ layer.W1[k]).chunk(2)
+        rows.append((torch.nn.functional.silu(gate) * value) @ layer.W2[k])
+    assert_allclose(out.detach(), torch.stack(rows).detach(), rtol=1e-5, atol=1e-6)
+
+
+def test_gated_experts_match_silu_parameter_count() -> None:
+    """SwiGLU experts have the parameters of the SiLU experts they replace, to within 1%."""
+    silu = sum(p.numel() for p in ExpertFFN(512, 2048, 8).parameters())
+    gated = sum(p.numel() for p in ExpertFFN(512, 2048, 8, gated=True).parameters())
+    assert abs(gated / silu - 1) < 0.01
+
+
+def test_classic_block_keeps_original_parameter_names() -> None:
+    """The classic block loads checkpoints trained before the LLaMA-style block existed."""
+    cfg = replace(TINY, block=BlockStyle.CLASSIC, charge_spin=ChargeSpin.EMBED)
+    names = set(AtomTransformer(cfg).state_dict())
+    expected = {
+        "charge_embed.weight",
+        "blocks.0.qkv.bias",
+        "blocks.0.ffn.b1",
+        "force_head.3.weight",
+    }
+    assert expected <= names
 
 
 def test_element_routing_sends_each_element_to_one_expert() -> None:
@@ -54,30 +99,32 @@ def test_loss_free_bias_lowers_overloaded_expert() -> None:
 
 
 @mark.parametrize("routing", [Routing.ELEMENT, Routing.LOSS_FREE])
-def test_energy_is_translation_invariant(routing: Routing) -> None:
+@mark.parametrize("cfg", VARIANTS)
+def test_energy_is_translation_invariant(routing: Routing, cfg: ModelConfig) -> None:
     """Rigidly translating a molecule leaves its predicted energy unchanged."""
     torch.manual_seed(0)
-    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=2, experts=4, routing=routing)).eval()
+    model = AtomTransformer(replace(cfg, routing=routing)).eval()
     e0, _ = model(WATER_Z, WATER_POS, WATER_MASK)
     e1, _ = model(WATER_Z, WATER_POS + torch.tensor([3.0, -2.0, 7.5]), WATER_MASK)
     assert_allclose(e0.detach(), e1.detach(), rtol=1e-5, atol=1e-5)
 
 
-def test_padding_does_not_change_predictions() -> None:
+@mark.parametrize("cfg", VARIANTS)
+def test_padding_does_not_change_predictions(cfg: ModelConfig) -> None:
     """Adding padding atoms leaves energies and real-atom forces unchanged."""
     torch.manual_seed(0)
-    model = AtomTransformer(TINY).eval()
+    model = AtomTransformer(cfg).eval()
     e0, f0 = model(WATER_Z[:, :3], WATER_POS[:, :3], WATER_MASK[:, :3])
     e1, f1 = model(WATER_Z, WATER_POS, WATER_MASK)
     assert_allclose(e0.detach(), e1.detach(), rtol=1e-5, atol=1e-6)
     assert_allclose(f0.detach(), f1[:, :3].detach(), rtol=1e-5, atol=1e-6)
 
 
-def test_conservative_forces_match_finite_differences() -> None:
+@mark.parametrize("cfg", VARIANTS)
+def test_conservative_forces_match_finite_differences(cfg: ModelConfig) -> None:
     """Conservative forces equal the negative finite-difference energy gradient."""
     torch.manual_seed(0)
-    cfg = ModelConfig(d=16, heads=2, layers=2, experts=4, direct_forces=False)
-    model = AtomTransformer(cfg).double().eval()
+    model = AtomTransformer(replace(cfg, direct_forces=False)).double().eval()
     pos = WATER_POS.double()
     _, forces = model(WATER_Z, pos.clone(), WATER_MASK)
     h = 1e-5
@@ -93,7 +140,7 @@ def test_conservative_forces_match_finite_differences() -> None:
 def test_charge_and_spin_change_energy_once_trained() -> None:
     """Charge and spin embeddings separate otherwise identical inputs once they are nonzero."""
     torch.manual_seed(0)
-    model = AtomTransformer(TINY).eval()
+    model = AtomTransformer(EMBED).eval()
     with torch.no_grad():
         model.charge_embed.weight.normal_()
     neutral, _ = model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([0]), torch.tensor([1]))
@@ -104,7 +151,7 @@ def test_charge_and_spin_change_energy_once_trained() -> None:
 def test_every_omol_charge_and_spin_has_its_own_embedding() -> None:
     """The extreme OMol25 states (charge ±10, multiplicity 11) are not clamped onto neighbors."""
     torch.manual_seed(0)
-    model = AtomTransformer(TINY).eval()
+    model = AtomTransformer(EMBED).eval()
     with torch.no_grad():
         model.charge_embed.weight.normal_()
         model.spin_embed.weight.normal_()
@@ -115,23 +162,47 @@ def test_every_omol_charge_and_spin_has_its_own_embedding() -> None:
     assert len({round(e, 6) for e in energies}) == len(energies)
 
 
-def test_bf16_autocast_keeps_energy_and_forces_in_fp32() -> None:
+def test_charge_and_spin_tokens_separate_every_omol_state() -> None:
+    """Global charge and spin tokens give each OMol25 charge and multiplicity its own energy."""
+    torch.manual_seed(0)
+    model = AtomTransformer(TINY).eval()
+    energies = [
+        model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([q]), torch.tensor([s]))[0].item()
+        for q, s in ((-10, 1), (-1, 1), (0, 1), (1, 1), (10, 1), (0, 2), (0, 11))
+    ]
+    assert len({round(e, 6) for e in energies}) == len(energies)
+
+
+def test_missing_charge_and_spin_mean_neutral_singlet() -> None:
+    """Without charge and spin inputs, the global tokens encode a neutral singlet."""
+    torch.manual_seed(0)
+    model = AtomTransformer(TINY).eval()
+    implicit, _ = model(WATER_Z, WATER_POS, WATER_MASK)
+    explicit, _ = model(WATER_Z, WATER_POS, WATER_MASK, torch.tensor([0]), torch.tensor([1]))
+    assert_allclose(implicit.detach(), explicit.detach())
+
+
+@mark.parametrize("cfg", VARIANTS)
+def test_bf16_autocast_keeps_energy_and_forces_in_fp32(cfg: ModelConfig) -> None:
     """Under bf16 autocast the energy sum and force head still produce fp32 outputs.
 
     A bf16 energy sum keeps about three significant digits, tens of meV for a 10 eV molecule.
     """
-    model = AtomTransformer(TINY).eval()
+    model = AtomTransformer(cfg).eval()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         energy, forces = model(WATER_Z, WATER_POS, WATER_MASK)
     assert energy.dtype == forces.dtype == torch.float32
 
 
-def test_feed_forward_skips_padding_atoms() -> None:
-    """Loss-free routing statistics count only real atoms, not padding."""
-    cfg = ModelConfig(d=16, heads=2, layers=1, experts=4, routing=Routing.LOSS_FREE)
+@mark.parametrize(("charge_spin", "tokens"), [(ChargeSpin.EMBED, 3), (ChargeSpin.TOKENS, 5)])
+def test_feed_forward_skips_padding_atoms(charge_spin: ChargeSpin, tokens: int) -> None:
+    """Loss-free routing statistics count real atoms and global tokens, not padding."""
+    cfg = ModelConfig(
+        d=16, heads=2, layers=1, experts=4, routing=Routing.LOSS_FREE, charge_spin=charge_spin
+    )
     model = AtomTransformer(cfg)
     layer = next(m for m in model.modules() if isinstance(m, ExpertFFN))
     seen: list[int] = []
     layer.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[0]))
     model(WATER_Z, WATER_POS, WATER_MASK)
-    assert seen == [3]
+    assert seen == [tokens]

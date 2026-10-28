@@ -3,6 +3,8 @@ model:
   d: 512
   experts: 8
   routing: element
+  block: classic
+  charge_spin: embed
 data:
   train: ${SMM_DATA}/omol4m/train
   val:

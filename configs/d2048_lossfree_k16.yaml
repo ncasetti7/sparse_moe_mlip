@@ -1,6 +1,7 @@
 # Learned loss-free routing, 16 experts at the K8 active size (3.3B total, 311M active).
 model:
   d: 2048
+  heads: 16
   experts: 16
   routing: loss_free
 data:

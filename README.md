@@ -13,6 +13,11 @@ layers are a sparse mixture of experts: each atom is evaluated by a single exper
 parameters grow with the number of experts while the cost per atom stays that of one expert.
 Atoms are routed either by element (fixed groups: H, C, O, N, halogens, other p-block,
 transition metals, other metals) or by a learned gate balanced without an auxiliary loss.
+The default block follows the LLaMA 2 backbone of the graph-free transformer (Kreiman et al.,
+arXiv 2510.02259): RMSNorm, bias-free attention, SwiGLU experts, gated-MLP energy and force
+heads, and molecular charge and spin as two global tokens with continuous values. The original
+design (`block: classic`, `charge_spin: embed`) stays available for comparison and old
+checkpoints.
 
 ## Environments
 

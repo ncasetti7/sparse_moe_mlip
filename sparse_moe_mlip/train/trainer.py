@@ -29,6 +29,9 @@ LAST = "last.pt"
 BEST = "best.pt"
 # Optimizer steps between walltime checks; every rank must stop at the same step.
 SYNC_EVERY = 50
+# Decay of the running loss average, and steps after a (re)start before it can flag a spike.
+SPIKE_DECAY = 0.99
+SPIKE_GRACE = 200
 
 
 class _IndexedBatches(Dataset[Batch]):
@@ -130,6 +133,21 @@ def loss_terms(
     return force_term + energy_weight * energy_term, diff.abs().sum().detach()
 
 
+def _drop_rows_after(path: Path, column: str, last: float) -> None:
+    """Remove log rows past the restored checkpoint, so a resumed run does not repeat them."""
+    if not path.exists():
+        return
+    with path.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    keep = [row for row in rows if float(row[column]) <= last]
+    if len(keep) == len(rows):
+        return
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(keep)
+
+
 class Trainer:
     """Train one configuration, resuming from the run directory when interrupted."""
 
@@ -158,6 +176,9 @@ class Trainer:
             self.model.parameters(), lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay
         )
         self.progress = self._restore()
+        if ctx.is_main:
+            _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
+            _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
         self.net: nn.Module = (
             DistributedDataParallel(self.model, device_ids=[ctx.local_rank])
             if ctx.world > 1 and ctx.device.type == "cuda"
@@ -169,6 +190,8 @@ class Trainer:
         self.warmup_steps = math.ceil(cfg.optim.warmup_fraction * self.total_steps)
         self.bf16 = cfg.run.precision == Precision.BF16
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
+        self.loss_avg: float | None = None
+        self.steps_since_start = 0
 
     def _reference(self) -> EnergyReference:
         path = self.cfg.data.reference or self.out / "reference.json"
@@ -194,6 +217,44 @@ class Trainer:
     def _save(self, name: str) -> None:
         if self.ctx.is_main:
             checkpoint.save(self.out / name, self.model, self.opt, self.progress)
+
+    def _spiked(self, stats: Tensor) -> bool:
+        """Report whether this step's loss over all GPUs spikes; otherwise update the average."""
+        factor = self.cfg.optim.spike_factor
+        if factor is None:
+            return False
+        loss = all_reduce_sum(stats[:1].clone()).item()
+        if not math.isfinite(loss):
+            return True
+        self.steps_since_start += 1
+        if self.loss_avg is None:
+            self.loss_avg = loss
+            return False
+        if self.steps_since_start > SPIKE_GRACE and loss > factor * self.loss_avg:
+            return True
+        self.loss_avg = SPIKE_DECAY * self.loss_avg + (1 - SPIKE_DECAY) * loss
+        return False
+
+    def _restart(self) -> None:
+        """Reload the last checkpoint and halve the learning rate from there on.
+
+        Raises:
+            RuntimeError: training has already restarted `max_restarts` times
+        """
+        old = self.progress
+        if old.restarts >= self.cfg.optim.max_restarts:
+            raise RuntimeError(f"loss spiked again after {old.restarts} restarts")
+        self.progress = checkpoint.load(self.out / LAST, self.model, self.opt)
+        self.progress.lr_scale = old.lr_scale / 2
+        self.progress.restarts = old.restarts + 1
+        self.loss_avg, self.steps_since_start = None, 0
+        if self.ctx.is_main:
+            print(
+                f"loss spike at step {old.step}: restarting from step {self.progress.step} "
+                f"at learning-rate scale {self.progress.lr_scale:g}",
+                flush=True,
+            )
+        self._save(LAST)
 
     def _epoch_plan(self, epoch: int) -> tuple[list[np.ndarray], Tensor]:
         """Return this rank's micro-batches for an epoch and the atoms in each optimizer step."""
@@ -282,7 +343,7 @@ class Trainer:
             decay_fraction=cfg.optim.decay_fraction,
         )
         for g in self.opt.param_groups:
-            g["lr"] = cfg.optim.lr * mult
+            g["lr"] = cfg.optim.lr * mult * self.progress.lr_scale
         self.opt.zero_grad(set_to_none=True)
         stats = torch.zeros(3, dtype=torch.float64, device=self.ctx.device)
         for i in range(self.accum):
@@ -322,6 +383,8 @@ class Trainer:
         start = last_save = time.monotonic()
         limit = None if cfg.run.max_hours is None else cfg.run.max_hours * 3600
         self.net.train()
+        if not (self.out / LAST).exists():
+            self._save(LAST)
         while p.epoch < cfg.optim.epochs and not p.done:
             index_batches, step_atoms = self._epoch_plan(p.epoch)
             micro = iter(
@@ -335,8 +398,13 @@ class Trainer:
             sums = torch.zeros(3, dtype=torch.float64, device=ctx.device)
             window = torch.zeros_like(sums)
             steps = 0
+            restarted = False
             for atoms in step_atoms[p.step_in_epoch :].tolist():
                 stats = self._train_step(micro, atoms)
+                if self._spiked(stats):
+                    self._restart()
+                    restarted = True
+                    break
                 sums += stats
                 window += stats
                 steps += 1
@@ -353,6 +421,9 @@ class Trainer:
                     if all_reduce_sum(over).item() > 0:
                         self._save(LAST)
                         return p
+            if restarted:
+                p = self.progress
+                continue
             p.epoch += 1
             p.step_in_epoch = 0
             all_reduce_sum(sums)
