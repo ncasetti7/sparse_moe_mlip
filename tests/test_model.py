@@ -9,6 +9,7 @@ from pytest import mark
 from sparse_moe_mlip.model import AtomTransformer, BlockStyle, ChargeSpin, ModelConfig, Routing
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN
+from sparse_moe_mlip.model.transformer import Block
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
 EMBED = replace(TINY, charge_spin=ChargeSpin.EMBED)
@@ -194,15 +195,35 @@ def test_bf16_autocast_keeps_energy_and_forces_in_fp32(cfg: ModelConfig) -> None
     assert energy.dtype == forces.dtype == torch.float32
 
 
-@mark.parametrize(("charge_spin", "tokens"), [(ChargeSpin.EMBED, 3), (ChargeSpin.TOKENS, 5)])
-def test_feed_forward_skips_padding_atoms(charge_spin: ChargeSpin, tokens: int) -> None:
-    """Loss-free routing statistics count real atoms and global tokens, not padding."""
+@mark.parametrize("charge_spin", [ChargeSpin.EMBED, ChargeSpin.TOKENS])
+def test_feed_forward_skips_padding_atoms(charge_spin: ChargeSpin) -> None:
+    """Routed experts see only real atoms: neither padding nor the charge and spin tokens."""
     cfg = ModelConfig(
         d=16, heads=2, layers=1, experts=4, routing=Routing.LOSS_FREE, charge_spin=charge_spin
     )
     model = AtomTransformer(cfg)
-    layer = next(m for m in model.modules() if isinstance(m, ExpertFFN))
+    layer = next(m for m in model.modules() if isinstance(m, Block)).ffn
     seen: list[int] = []
     layer.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[0]))
     model(WATER_Z, WATER_POS, WATER_MASK)
-    assert seen == [tokens]
+    assert seen == [3]
+
+
+def test_charge_and_spin_tokens_use_their_own_feed_forward_layer() -> None:
+    """The two global tokens of each molecule go through the shared, non-expert layer."""
+    model = AtomTransformer(replace(TINY, layers=1))
+    layer = next(m for m in model.modules() if isinstance(m, Block)).global_ffn
+    assert layer is not None
+    seen: list[int] = []
+    layer.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[0]))
+    model(WATER_Z.repeat(3, 1), WATER_POS.repeat(3, 1, 1), WATER_MASK.repeat(3, 1))
+    assert seen == [6]
+
+
+def test_global_feed_forward_counts_as_active() -> None:
+    """Only routed experts are divided by the expert count; the global layer is always used."""
+    model = AtomTransformer(TINY)
+    total, active = model.parameter_counts()
+    blocks = [m for m in model.modules() if isinstance(m, Block)]
+    routed = sum(p.numel() for blk in blocks for p in blk.ffn.parameters())
+    assert total - active == routed - routed // TINY.experts

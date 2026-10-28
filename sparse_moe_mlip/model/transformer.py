@@ -119,7 +119,11 @@ class GatedMLP(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-norm transformer block: all-atom attention, then the expert feed-forward layer."""
+    """Pre-norm transformer block: all-token attention, then the feed-forward layers.
+
+    Atoms go to their routed expert. With charge and spin tokens, those two tokens share a
+    dense feed-forward layer of their own, hidden width `d`, so no atom expert serves them.
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         """Initialize attention and feed-forward sublayers.
@@ -143,14 +147,20 @@ class Block(nn.Module):
             num_elements=cfg.num_elements,
             gated=cfg.block == BlockStyle.LLAMA,
         )
+        self.globals = GLOBAL_TOKENS if cfg.charge_spin == ChargeSpin.TOKENS else 0
+        self.global_ffn = (
+            ExpertFFN(cfg.d, cfg.d, 1, gated=cfg.block == BlockStyle.LLAMA)
+            if self.globals
+            else None
+        )
 
     def forward(  # ty: ignore[invalid-mutable-override]
         self, x: Tensor, mask: Tensor, key_mask: Tensor, z: Tensor
     ) -> Tensor:
-        """Update atom features; the feed-forward layer runs on real atoms only.
+        """Update token features; feed-forward layers run on real tokens only.
 
         Args:
-            x: atom features, shape (batch, atoms, d)
+            x: token features, global tokens first, shape (batch, atoms, d)
             mask: True for real tokens, shape (batch, atoms)
             key_mask: attention mask over keys, shape (batch, 1, atoms, atoms)
             z: atomic numbers (0 for global tokens and padding), shape (batch, atoms)
@@ -167,11 +177,19 @@ class Block(nn.Module):
         )
         attn = scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         x = x + self.o(attn.transpose(1, 2).reshape(b, n, d))
-        real = mask.reshape(-1)
-        h = self.n2(x).reshape(b * n, d)[real]
-        update = torch.zeros(b * n, d, dtype=h.dtype, device=h.device)
-        update[real] = self.ffn(h, z.reshape(-1)[real])
-        return x + update.reshape(b, n, d)
+        h = self.n2(x)
+        update = torch.zeros_like(h)
+        if self.global_ffn is not None:
+            g = h[:, : self.globals].reshape(-1, d)
+            update[:, : self.globals] = self.global_ffn(g, z.new_zeros(g.shape[0])).reshape(
+                b, self.globals, d
+            )
+        atoms = mask.clone()
+        atoms[:, : self.globals] = False
+        real = atoms.reshape(-1)
+        flat = update.reshape(b * n, d)
+        flat[real] = self.ffn(h.reshape(b * n, d)[real], z.reshape(-1)[real]).to(flat.dtype)
+        return x + update
 
 
 class AtomTransformer(nn.Module):
@@ -179,7 +197,7 @@ class AtomTransformer(nn.Module):
 
     Atom tokens are an element embedding plus a learned map of molecule-centered Cartesian
     coordinates. Charge and spin either add embeddings to every atom or enter as two global
-    tokens that every atom can attend to; under element routing the global tokens use expert 0.
+    tokens that every atom can attend to, with a dense feed-forward layer of their own.
     Rotational symmetry is not built in. Energy is a sum of per-atom energies; forces come from
     a direct head or from the negative energy gradient.
     """
@@ -309,6 +327,8 @@ class AtomTransformer(nn.Module):
         """
         total = sum(p.numel() for p in self.parameters())
         expert = sum(
-            p.numel() for n, p in self.named_parameters() if n.split(".")[-1] in EXPERT_PARAMS
+            p.numel()
+            for n, p in self.named_parameters()
+            if n.split(".")[-2:-1] == ["ffn"] and n.split(".")[-1] in EXPERT_PARAMS
         )
         return total, total - expert + expert // self.cfg.experts

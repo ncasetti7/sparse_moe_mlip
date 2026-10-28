@@ -9,7 +9,7 @@ from torch import Tensor
 
 from sparse_moe_mlip.model import AtomTransformer, ModelConfig
 
-PRODUCTION = ModelConfig(d=2048, heads=16, layers=6, experts=8, ffn_mult=4)
+PRODUCTION = ModelConfig(d=2048, heads=16, layers=12, experts=8, ffn_mult=4)
 OMOL_4M = 3_960_000
 
 

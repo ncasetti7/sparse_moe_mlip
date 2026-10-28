@@ -1,7 +1,8 @@
-# Element routing, 8 chemistry groups (1.7B total, 311M active).
+# Element routing, 8 chemistry groups (3.5B total, 726M active).
 model:
   d: 2048
   heads: 16
+  layers: 12
   experts: 8
   routing: element
 data:
