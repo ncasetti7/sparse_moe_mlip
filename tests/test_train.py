@@ -225,3 +225,21 @@ def test_loss_spike_restarts_from_checkpoint_at_half_learning_rate(
     assert progress.restarts == 1
     assert progress.lr_scale == approx(0.5)
     assert trainer.opt.param_groups[0]["lr"] <= 0.5 * 3e-3
+
+
+def test_single_outlier_step_does_not_restart(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """One step far above the running average is an outlier batch, not a spike."""
+    monkeypatch.setattr("sparse_moe_mlip.train.trainer.SPIKE_GRACE", 0)
+    trainer = Trainer(_config(data, tmp_path / "run", epochs=2), CPU)
+    step = Trainer._train_step
+    calls = []
+
+    def outlier_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        calls.append(self.progress.step)
+        return stats * 100 if len(calls) == 4 else stats
+
+    monkeypatch.setattr(Trainer, "_train_step", outlier_step)
+    progress = trainer.fit()
+    assert progress.done
+    assert progress.restarts == 0

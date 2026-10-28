@@ -192,6 +192,7 @@ class Trainer:
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
         self.loss_avg: float | None = None
         self.steps_since_start = 0
+        self.steps_above = 0
 
     def _reference(self) -> EnergyReference:
         path = self.cfg.data.reference or self.out / "reference.json"
@@ -231,7 +232,9 @@ class Trainer:
             self.loss_avg = loss
             return False
         if self.steps_since_start > SPIKE_GRACE and loss > factor * self.loss_avg:
-            return True
+            self.steps_above += 1
+            return self.steps_above >= self.cfg.optim.spike_patience
+        self.steps_above = 0
         self.loss_avg = SPIKE_DECAY * self.loss_avg + (1 - SPIKE_DECAY) * loss
         return False
 
@@ -247,8 +250,10 @@ class Trainer:
         self.progress = checkpoint.load(self.out / LAST, self.model, self.opt)
         self.progress.lr_scale = old.lr_scale / 2
         self.progress.restarts = old.restarts + 1
-        self.loss_avg, self.steps_since_start = None, 0
+        self.loss_avg, self.steps_since_start, self.steps_above = None, 0, 0
         if self.ctx.is_main:
+            _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
+            _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
             print(
                 f"loss spike at step {old.step}: restarting from step {self.progress.step} "
                 f"at learning-rate scale {self.progress.lr_scale:g}",
