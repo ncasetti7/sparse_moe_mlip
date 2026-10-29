@@ -442,3 +442,34 @@ def test_muon_recipe_reduces_validation_error(data: Path, tmp_path: Path) -> Non
     with (tmp_path / "run" / "metrics.csv").open() as f:
         errors = [float(row["val_force_mae"]) for row in csv.DictReader(f)]
     assert errors[-1] < errors[0]
+
+
+def _muon_worker(rank: int, init: str, out: str) -> None:
+    torch.distributed.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
+    torch.manual_seed(0)
+    params = [torch.randn(3, 4, 6), torch.randn(5, 4), torch.randn(7, 3)]
+    grads = [torch.randn_like(p) for p in params]
+    opt = MuonAdamW([{"params": params, "lr": 0.1, "weight_decay": 0.01, "muon": True}])
+    for p, g in zip(params, grads, strict=True):
+        p.grad = g
+    opt.step()
+    torch.save(params, f"{out}.{rank}")
+    torch.distributed.destroy_process_group()
+
+
+def test_distributed_muon_matches_single_process(tmp_path: Path) -> None:
+    """Splitting orthogonalization across two ranks gives every rank the single-process step."""
+    out = str(tmp_path / "params")
+    torch.multiprocessing.spawn(
+        _muon_worker, args=(f"file://{tmp_path / 'init'}", out), nprocs=2, join=True
+    )
+    torch.manual_seed(0)
+    params = [torch.randn(3, 4, 6), torch.randn(5, 4), torch.randn(7, 3)]
+    grads = [torch.randn_like(p) for p in params]
+    opt = MuonAdamW([{"params": params, "lr": 0.1, "weight_decay": 0.01, "muon": True}])
+    for p, g in zip(params, grads, strict=True):
+        p.grad = g
+    opt.step()
+    for rank in range(2):
+        for a, b in zip(torch.load(f"{out}.{rank}"), params, strict=True):
+            assert torch.equal(a, b)

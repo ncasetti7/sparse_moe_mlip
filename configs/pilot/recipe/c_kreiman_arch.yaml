@@ -1,0 +1,26 @@
+# Recipe matrix (c): Kreiman et al.'s released architecture details on the current recipe:
+# full-width SwiGLU, 4d gated heads, biases, concatenated embedding, 8 registers, normal init.
+# About 34% more active parameters than (a).
+model:
+  d: 512
+  heads: 4
+  layers: 12
+  experts: 8
+  routing: element
+  ffn_matched: false
+  head_mult: 4
+  bias: true
+  embedding: concat
+  registers: 8
+  init: normal
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  global_batch_size: 512
+optim:
+  lr: 3e-4
+  epochs: 3
+run:
+  out_dir: ${SMM_RUNS}/pilot/recipe/c_kreiman_arch

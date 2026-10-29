@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 # Quintic Newton-Schulz coefficients of the reference implementation.
@@ -39,6 +40,27 @@ def orthogonalize(g: Tensor, steps: int = 5) -> Tensor:
     return x.mT if tall else x
 
 
+def balance(sizes: list[int], ranks: int) -> list[int]:
+    """Assign items to ranks, largest first, each to the least-loaded rank.
+
+    Args:
+        sizes: work per item
+        ranks: number of ranks
+
+    Returns:
+        Owning rank of each item, in input order
+
+    Examples:
+        >>> balance([1, 5, 2, 4], 2)
+        [0, 0, 1, 1]
+    """
+    load, owner = [0] * ranks, [0] * len(sizes)
+    for i in sorted(range(len(sizes)), key=lambda i: -sizes[i]):
+        r = min(range(ranks), key=load.__getitem__)
+        owner[i], load[r] = r, load[r] + sizes[i]
+    return owner
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """Muon for groups with `muon: True`, AdamW for the others.
 
@@ -46,6 +68,10 @@ class MuonAdamW(torch.optim.Optimizer):
     `in_out: True` as (..., in, out), like stacked expert weights; each matrix is orthogonalized
     on its own and its update scaled by sqrt(max(1, out / in)), as in the reference
     implementation. Every group keeps its starting learning rate as `base_lr`.
+
+    Orthogonalization costs grow with total, not active, parameters, so under data parallelism
+    each rank orthogonalizes a balanced share of the matrices and broadcasts the updates;
+    momentum stays on every rank, so any rank's state is a complete checkpoint.
     """
 
     def __init__(
@@ -73,22 +99,39 @@ class MuonAdamW(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self, closure: None = None) -> None:  # ty: ignore[invalid-method-override]
         """Take one optimization step."""
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if world > 1 else 0
+        muon = []
         for group in self.param_groups:
             for p in group["params"]:
-                if p.grad is not None:
-                    (self._muon if group["muon"] else self._adamw)(p, group)
+                if p.grad is None:
+                    continue
+                if group["muon"]:
+                    muon.append((p, group, self._momentum(p, group)))
+                else:
+                    self._adamw(p, group)
+        owners = balance([p.numel() for p, _, _ in muon], world)
+        updates = [
+            orthogonalize(g, self.ns_steps)
+            if owner == rank
+            else torch.empty_like(g, dtype=torch.bfloat16)
+            for (_, _, g), owner in zip(muon, owners, strict=True)
+        ]
+        for (p, group, _), owner, update in zip(muon, owners, updates, strict=True):
+            if world > 1:
+                dist.broadcast(update, src=owner)
+            fan_in, fan_out = p.shape[-2:] if group["in_out"] else p.shape[-2:][::-1]
+            p.mul_(1 - group["lr"] * group["weight_decay"])
+            p.add_(update.to(p.dtype), alpha=-group["lr"] * max(1.0, fan_out / fan_in) ** 0.5)
 
-    def _muon(self, p: Tensor, group: dict[str, Any]) -> None:
+    def _momentum(self, p: Tensor, group: dict[str, Any]) -> Tensor:
         state = self.state[p]
         if not state:
             state["momentum"] = torch.zeros_like(p)
         buf, mu, grad = state["momentum"], group["momentum"], p.grad
         assert grad is not None
         buf.lerp_(grad, 1 - mu)
-        update = orthogonalize(grad.lerp(buf, mu), self.ns_steps)
-        fan_in, fan_out = p.shape[-2:] if group["in_out"] else p.shape[-2:][::-1]
-        p.mul_(1 - group["lr"] * group["weight_decay"])
-        p.add_(update.to(p.dtype), alpha=-group["lr"] * max(1.0, fan_out / fan_in) ** 0.5)
+        return grad.lerp(buf, mu)
 
     def _adamw(self, p: Tensor, group: dict[str, Any]) -> None:
         state = self.state[p]
