@@ -6,13 +6,23 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from pytest import approx, fixture
+from pytest import approx, fixture, mark
 
 from sparse_moe_mlip.data.packed import Batch, PackedDataset, Structure, write_packed
-from sparse_moe_mlip.train.config import Loss, RunConfig, Schedule
+from sparse_moe_mlip.model import AtomTransformer, ModelConfig
+from sparse_moe_mlip.train.config import Loss, OptimSection, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
+from sparse_moe_mlip.train.muon import MuonAdamW
 from sparse_moe_mlip.train.schedule import lr_multiplier
-from sparse_moe_mlip.train.trainer import LAST, RESTART, Trainer, loss_terms, random_rotations
+from sparse_moe_mlip.train.trainer import (
+    LAST,
+    RESTART,
+    Trainer,
+    build_optimizer,
+    loss_terms,
+    random_rotations,
+    target_scales,
+)
 
 CPU = Context(rank=0, world=1, local_rank=0, device=torch.device("cpu"))
 
@@ -57,7 +67,7 @@ def _config(
     global_batch: int = 16,
     micro_batch: int = 16,
     warmup: float = 0.1,
-    **optim: float,
+    **optim: float | str,
 ) -> RunConfig:
     return RunConfig.model_validate(
         {
@@ -116,16 +126,23 @@ def test_training_reduces_validation_energy_error(data: Path, tmp_path: Path) ->
     assert len(step_rows) == 1 + first.step // trainer.cfg.run.log_every
 
 
-def test_resumed_run_matches_uninterrupted_run(data: Path, tmp_path: Path) -> None:
+@mark.parametrize("optimizer", ["adamw", "muon"])
+def test_resumed_run_matches_uninterrupted_run(data: Path, tmp_path: Path, optimizer: str) -> None:
     """Stopping after one epoch and resuming gives the same weights as training straight through.
 
     Uses a constant schedule without warmup so the shorter first run sees the same learning
     rates.
     """
-    straight = Trainer(_config(data, tmp_path / "a", 2, Schedule.CONSTANT, warmup=0), CPU)
+
+    def cfg(out: str, epochs: int) -> RunConfig:
+        return _config(
+            data, tmp_path / out, epochs, Schedule.CONSTANT, warmup=0, optimizer=optimizer
+        )
+
+    straight = Trainer(cfg("a", 2), CPU)
     straight.fit()
-    Trainer(_config(data, tmp_path / "b", 1, Schedule.CONSTANT, warmup=0), CPU).fit()
-    resumed = Trainer(_config(data, tmp_path / "b", 2, Schedule.CONSTANT, warmup=0), CPU)
+    Trainer(cfg("b", 1), CPU).fit()
+    resumed = Trainer(cfg("b", 2), CPU)
     resumed.progress.done = False
     resumed.fit()
     for (name, a), b in zip(
@@ -337,3 +354,91 @@ def test_logged_loss_averages_steps_in_window(data: Path, tmp_path: Path, monkey
     with (tmp_path / "run" / "steps.csv").open() as f:
         losses = [float(row["train_loss"]) for row in csv.DictReader(f)]
     assert losses == approx([1.0] * len(losses))
+
+
+def test_muon_takes_block_matrices_and_adamw_the_rest() -> None:
+    """Muon gets attention and expert matrices; embeddings, norms, and heads stay on AdamW."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2))
+    opt = build_optimizer(model, OptimSection(optimizer="muon"))
+    names = {id(p): n for n, p in model.named_parameters()}
+    groups = {
+        (g["muon"], g["in_out"]): {names[id(p)] for p in g["params"]} for g in opt.param_groups
+    }
+    assert "blocks.0.qkv.weight" in groups[True, False]
+    assert {"blocks.0.ffn.W1", "blocks.0.global_ffn.W2"} <= groups[True, True]
+    assert {"embed.weight", "blocks.0.n1.weight", "energy_head.hidden.weight"} <= groups[
+        False, False
+    ]
+    assert opt.param_groups[0]["base_lr"] == OptimSection().lr
+
+
+def test_auxiliary_adamw_matches_torch() -> None:
+    """MuonAdamW's AdamW groups take the same steps as `torch.optim.AdamW`."""
+    torch.manual_seed(0)
+    a, b = torch.randn(5, requires_grad=True), torch.zeros(5, requires_grad=True)
+    with torch.no_grad():
+        b.copy_(a)
+    ours = MuonAdamW([{"params": [a], "lr": 1e-2, "weight_decay": 0.1}])
+    ref = torch.optim.AdamW([b], lr=1e-2, weight_decay=0.1)
+    for _ in range(3):
+        g = torch.randn(5)
+        for p, opt in ((a, ours), (b, ref)):
+            p.grad = g.clone()
+            opt.step()
+    assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_stacked_muon_update_matches_linear_layout() -> None:
+    """An (in, out) expert stack moves exactly like the same matrices stored as (out, in)."""
+    torch.manual_seed(0)
+    stack = torch.randn(2, 4, 6, requires_grad=True)
+    linears = [m.detach().mT.clone().requires_grad_(True) for m in stack]
+    grad = torch.randn(2, 4, 6)
+    muon = {"lr": 0.1, "weight_decay": 0.0, "muon": True}
+    stacked = MuonAdamW([{"params": [stack], "in_out": True, **muon}])
+    flat = MuonAdamW([{"params": linears, **muon}])
+    stack.grad = grad.clone()
+    for m, g in zip(linears, grad, strict=True):
+        m.grad = g.mT.clone()
+    stacked.step()
+    flat.step()
+    for m, s in zip(linears, stack, strict=True):
+        assert torch.allclose(m.mT, s, atol=1e-6)
+
+
+def test_target_scaling_divides_each_loss_term(data: Path) -> None:
+    """Scaled losses divide the force and energy terms by the training-set deviations."""
+    ds = PackedDataset(data / "train")
+    force_std, energy_std = target_scales(ds, np.zeros(len(ds)))
+    assert force_std > 0
+    assert energy_std > 0
+    batch = ds.batch(range(4))
+    pred_e, pred_f = batch.energy + 1, batch.forces + 1
+    atoms = float(batch.mask.sum())
+    raw, _ = loss_terms(
+        batch, pred_e, pred_f, loss=Loss.L2MAE, energy_weight=1, atoms=atoms, molecules=4
+    )
+    scaled, _ = loss_terms(
+        batch,
+        pred_e,
+        pred_f,
+        loss=Loss.L2MAE,
+        energy_weight=1,
+        atoms=atoms,
+        molecules=4,
+        force_scale=2,
+        energy_scale=4,
+    )
+    force = float((pred_f - batch.forces)[batch.mask].norm(dim=-1).mean())
+    energy = float((1 / batch.natoms).mean())
+    assert float(raw) == approx(force + energy)
+    assert float(scaled) == approx(force / 2 + energy / 4)
+
+
+def test_muon_recipe_reduces_validation_error(data: Path, tmp_path: Path) -> None:
+    """Muon with scaled targets trains: validation force error falls below its first epoch's."""
+    cfg = _config(data, tmp_path / "run", 6, optimizer="muon", target_scaling="std")
+    Trainer(cfg, CPU).fit()
+    with (tmp_path / "run" / "metrics.csv").open() as f:
+        errors = [float(row["val_force_mae"]) for row in csv.DictReader(f)]
+    assert errors[-1] < errors[0]

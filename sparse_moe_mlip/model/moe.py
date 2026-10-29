@@ -101,8 +101,9 @@ def swiglu_hidden(d_ff: int) -> int:
 class ExpertFFN(nn.Module):
     """Feed-forward layer split into experts, each atom evaluated by exactly one.
 
-    Experts are two-layer SiLU networks with biases, or bias-free SwiGLU networks with the
-    same parameter count (`gated`). With one expert this is an ordinary dense feed-forward
+    Experts are two-layer SiLU networks, or SwiGLU networks (`gated`) whose hidden width is
+    either reduced to keep the SiLU parameter count (`matched`) or the full `d_ff`, as in
+    Kreiman et al.'s released code. With one expert this is an ordinary dense feed-forward
     layer. Loss-free routing scores
     experts with a linear gate and adds a balancing bias before choosing the top expert; the
     bias is nudged toward equal loads during training and frozen at inference, and the output
@@ -127,6 +128,8 @@ class ExpertFFN(nn.Module):
         bias_rate: float = 1e-3,
         load_decay: float = 0.98,
         gated: bool = False,
+        matched: bool = True,
+        bias: bool | None = None,
     ) -> None:
         """Initialize expert weights and the router.
 
@@ -139,7 +142,9 @@ class ExpertFFN(nn.Module):
             num_elements: size of the atomic-number vocabulary
             bias_rate: step size of the loss-free balancing bias
             load_decay: decay of the running expert-load average
-            gated: bias-free SwiGLU experts instead of SiLU experts with biases
+            gated: SwiGLU experts instead of SiLU experts
+            matched: shrink the SwiGLU hidden width to the SiLU parameter count
+            bias: add biases (default: SiLU experts have them, SwiGLU experts do not)
         """
         super().__init__()
         self.num_experts = num_experts
@@ -147,17 +152,17 @@ class ExpertFFN(nn.Module):
         self.bias_rate = bias_rate
         self.load_decay = load_decay
         self.gated = gated
-        if gated:
+        if gated and matched:
             d_ff = swiglu_hidden(d_ff)
-            self.W1 = nn.Parameter(torch.randn(num_experts, d, 2 * d_ff) * d**-0.5)
-            self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
+        width = 2 * d_ff if gated else d_ff
+        self.W1 = nn.Parameter(torch.randn(num_experts, d, width) * d**-0.5)
+        self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
+        if (not gated) if bias is None else bias:
+            self.b1 = nn.Parameter(torch.zeros(num_experts, width))
+            self.b2 = nn.Parameter(torch.zeros(num_experts, d))
+        else:
             self.register_parameter("b1", None)
             self.register_parameter("b2", None)
-        else:
-            self.W1 = nn.Parameter(torch.randn(num_experts, d, d_ff) * d**-0.5)
-            self.b1 = nn.Parameter(torch.zeros(num_experts, d_ff))
-            self.W2 = nn.Parameter(torch.randn(num_experts, d_ff, d) * d_ff**-0.5)
-            self.b2 = nn.Parameter(torch.zeros(num_experts, d))
         self.register_buffer("z2e", element_to_expert(num_elements, num_experts, element_groups))
         if self.routing == Routing.LOSS_FREE:
             self.gate = nn.Linear(d, num_experts)

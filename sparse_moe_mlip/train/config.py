@@ -8,7 +8,15 @@ from typing import Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from sparse_moe_mlip.model import BlockStyle, ChargeSpin, ElementGroups, ModelConfig, Routing
+from sparse_moe_mlip.model import (
+    BlockStyle,
+    ChargeSpin,
+    ElementGroups,
+    Embedding,
+    Init,
+    ModelConfig,
+    Routing,
+)
 
 
 class Schedule(StrEnum):
@@ -25,6 +33,28 @@ class Loss(StrEnum):
     L2MAE = "l2mae"
     MAE = "mae"
     MSE = "mse"
+
+
+class Optimizer(StrEnum):
+    """Optimizers.
+
+    `ADAMW` updates every parameter with AdamW. `MUON` updates the transformer blocks' weight
+    matrices with Muon and the rest with AdamW, as in Kreiman et al.'s released code.
+    """
+
+    ADAMW = "adamw"
+    MUON = "muon"
+
+
+class TargetScaling(StrEnum):
+    """Loss units.
+
+    `NONE` keeps raw errors (eV/Å and eV per atom). `STD` divides force and energy errors by
+    the training set's standard deviations, as in Kreiman et al.'s released code.
+    """
+
+    NONE = "none"
+    STD = "std"
 
 
 class Precision(StrEnum):
@@ -52,6 +82,12 @@ class ModelSection(_Strict):
     charge_spin: ChargeSpin = ChargeSpin.TOKENS
     block: BlockStyle = BlockStyle.LLAMA
     direct_forces: bool = True
+    ffn_matched: bool = True
+    head_mult: int = Field(1, ge=1)
+    bias: bool = False
+    embedding: Embedding = Embedding.SUM
+    registers: int = Field(0, ge=0)
+    init: Init = Init.DEFAULT
 
     def build(self) -> ModelConfig:
         """Convert to the model's configuration.
@@ -122,10 +158,15 @@ class OptimSection(_Strict):
     (`diverge_factor: None` disables this), restarts automatically. A smaller excursion,
     `warn_patience` steps above `warn_factor` times the average, is reported by log and email and
     left for a person to judge (`smm restart`); single outlier batches are common and do not count.
+    With `optimizer: muon`, the blocks' weight matrices use `muon_lr` and `muon_weight_decay`
+    and everything else uses AdamW with `lr` and `weight_decay`; the schedule scales both.
     """
 
+    optimizer: Optimizer = Optimizer.ADAMW
     lr: float = 3e-4
     weight_decay: float = 1e-3
+    muon_lr: float = 0.01
+    muon_weight_decay: float = 1e-4
     epochs: int = 100
     warmup_fraction: float = Field(0.1, ge=0, lt=1)
     schedule: Schedule = Schedule.COSINE
@@ -134,6 +175,7 @@ class OptimSection(_Strict):
     grad_clip: float = 100
     loss: Loss = Loss.L2MAE
     energy_weight: float = 1
+    target_scaling: TargetScaling = TargetScaling.NONE
     diverge_factor: float | None = Field(5.0, gt=1)
     diverge_patience: int = Field(500, ge=1)
     warn_factor: float = Field(2.0, gt=1)

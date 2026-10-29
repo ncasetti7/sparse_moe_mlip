@@ -23,8 +23,16 @@ from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.checkpoint import Progress
-from sparse_moe_mlip.train.config import Loss, Precision, RunConfig
+from sparse_moe_mlip.train.config import (
+    Loss,
+    Optimizer,
+    OptimSection,
+    Precision,
+    RunConfig,
+    TargetScaling,
+)
 from sparse_moe_mlip.train.distributed import Context, all_reduce_sum, setup, teardown
+from sparse_moe_mlip.train.muon import MuonAdamW
 from sparse_moe_mlip.train.schedule import lr_multiplier
 
 LAST = "last.pt"
@@ -37,6 +45,8 @@ SYNC_EVERY = 50
 # The average follows only steps below the warning level, so an excursion cannot raise its bar.
 SPIKE_DECAY = 0.99
 SPIKE_GRACE = 200
+# Molecules sampled to estimate target standard deviations for `target_scaling: std`.
+TARGET_SAMPLE = 20_000
 
 
 class _IndexedBatches(Dataset[Batch]):
@@ -96,6 +106,8 @@ def loss_terms(
     energy_weight: float,
     atoms: float,
     molecules: float,
+    force_scale: float = 1,
+    energy_scale: float = 1,
 ) -> tuple[Tensor, Tensor]:
     """Compute one micro-batch's share of an optimizer step's loss.
 
@@ -114,6 +126,8 @@ def loss_terms(
         energy_weight: weight of the energy term
         atoms: atoms in the optimizer step
         molecules: molecules in the optimizer step
+        force_scale: divisor of the force term
+        energy_scale: divisor of the energy term
 
     Returns:
         Loss share and summed absolute force-component error
@@ -135,7 +149,56 @@ def loss_terms(
             energy_term = e_diff.pow(2).sum() / molecules
         case _:
             raise ValueError(f"Unknown loss: {loss}")
-    return force_term + energy_weight * energy_term, diff.abs().sum().detach()
+    total = force_term / force_scale + energy_weight * energy_term / energy_scale
+    return total, diff.abs().sum().detach()
+
+
+def target_scales(ds: PackedDataset, offset: np.ndarray, seed: int = 0) -> tuple[float, float]:
+    """Estimate the standard deviations of force components and of referenced energies.
+
+    A fixed random sample of molecules keeps every rank and every resumed job in agreement.
+
+    Args:
+        ds: training set
+        offset: per-molecule reference energies
+        seed: sampling seed
+
+    Returns:
+        Force-component and energy standard deviations
+    """
+    rng = np.random.default_rng(seed)
+    idx = np.sort(rng.choice(len(ds), size=min(TARGET_SAMPLE, len(ds)), replace=False))
+    forces = np.concatenate([ds[int(i)].forces.reshape(-1) for i in idx])
+    energy = np.asarray(ds.field("energy"))[idx] - offset[idx]
+    return float(forces.std()), float(energy.std())
+
+
+def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
+    """Create the configured optimizer; every parameter group records its `base_lr`.
+
+    Args:
+        model: model to optimize
+        o: optimizer settings
+
+    Returns:
+        AdamW over every parameter, or Muon over the blocks' weight matrices plus AdamW
+    """
+    if o.optimizer == Optimizer.ADAMW:
+        groups = [{"params": list(model.parameters()), "base_lr": o.lr}]
+        return torch.optim.AdamW(groups, lr=o.lr, weight_decay=o.weight_decay)
+    linear, stacked, rest = [], [], []
+    for name, p in model.named_parameters():
+        if not name.startswith("blocks.") or p.ndim < 2:
+            rest.append(p)
+        else:
+            (linear if p.ndim == 2 else stacked).append(p)
+    muon = {"lr": o.muon_lr, "weight_decay": o.muon_weight_decay, "muon": True}
+    groups = [
+        {"params": rest, "lr": o.lr, "weight_decay": o.weight_decay},
+        {"params": linear, **muon},
+        {"params": stacked, **muon, "in_out": True},
+    ]
+    return MuonAdamW(g for g in groups if g["params"])
 
 
 def _drop_rows_after(path: Path, column: str, last: float) -> None:
@@ -177,9 +240,14 @@ class Trainer:
         self.val_offsets = {name: ref.baseline(ds) for name, ds in self.val_sets.items()}
 
         self.model = AtomTransformer(cfg.model.build()).to(ctx.device)
-        self.opt = torch.optim.AdamW(
-            self.model.parameters(), lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay
+        self.opt = build_optimizer(self.model, cfg.optim)
+        self.force_scale, self.energy_scale = (
+            target_scales(self.train_ds, self.train_offset)
+            if cfg.optim.target_scaling == TargetScaling.STD
+            else (1.0, 1.0)
         )
+        if ctx.is_main and cfg.optim.target_scaling == TargetScaling.STD:
+            print(f"target scales: force {self.force_scale:.4g}, energy {self.energy_scale:.4g}")
         self.progress = self._restore()
         if ctx.is_main:
             _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
@@ -392,7 +460,7 @@ class Trainer:
             decay_fraction=cfg.optim.decay_fraction,
         )
         for g in self.opt.param_groups:
-            g["lr"] = cfg.optim.lr * mult * self.progress.lr_scale
+            g["lr"] = g.get("base_lr", cfg.optim.lr) * mult * self.progress.lr_scale
         self.opt.zero_grad(set_to_none=True)
         stats = torch.zeros(3, dtype=torch.float64, device=self.ctx.device)
         for i in range(self.accum):
@@ -413,6 +481,8 @@ class Trainer:
                     energy_weight=cfg.optim.energy_weight,
                     atoms=atoms,
                     molecules=cfg.data.global_batch_size,
+                    force_scale=self.force_scale,
+                    energy_scale=self.energy_scale,
                 )
                 (loss * self.ctx.world).backward()
             stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
