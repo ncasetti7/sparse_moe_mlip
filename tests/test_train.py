@@ -1,5 +1,6 @@
 """Tests for the training schedule, loss, and loop."""
 
+import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,7 +12,7 @@ from sparse_moe_mlip.data.packed import Batch, PackedDataset, Structure, write_p
 from sparse_moe_mlip.train.config import Loss, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
 from sparse_moe_mlip.train.schedule import lr_multiplier
-from sparse_moe_mlip.train.trainer import Trainer, loss_terms, random_rotations
+from sparse_moe_mlip.train.trainer import LAST, RESTART, Trainer, loss_terms, random_rotations
 
 CPU = Context(rank=0, world=1, local_rank=0, device=torch.device("cpu"))
 
@@ -56,6 +57,7 @@ def _config(
     global_batch: int = 16,
     micro_batch: int = 16,
     warmup: float = 0.1,
+    **optim: float,
 ) -> RunConfig:
     return RunConfig.model_validate(
         {
@@ -74,6 +76,7 @@ def _config(
                 "epochs": epochs,
                 "warmup_fraction": warmup,
                 "schedule": schedule,
+                **optim,
             },
             "run": {"out_dir": out, "precision": "fp32", "log_every": 4},
         }
@@ -206,7 +209,7 @@ def test_l2mae_uses_error_vector_length() -> None:
     assert float(loss) == approx((5 + 2) / 5)
 
 
-def test_loss_spike_restarts_from_checkpoint_at_half_learning_rate(
+def test_non_finite_loss_restarts_from_checkpoint_at_half_learning_rate(
     data: Path, tmp_path: Path, monkeypatch
 ) -> None:
     """A non-finite step loss reloads the last checkpoint and halves the learning rate."""
@@ -228,7 +231,7 @@ def test_loss_spike_restarts_from_checkpoint_at_half_learning_rate(
 
 
 def test_single_outlier_step_does_not_restart(data: Path, tmp_path: Path, monkeypatch) -> None:
-    """One step far above the running average is an outlier batch, not a spike."""
+    """One step far above the running average is an outlier batch, not an instability."""
     monkeypatch.setattr("sparse_moe_mlip.train.trainer.SPIKE_GRACE", 0)
     trainer = Trainer(_config(data, tmp_path / "run", epochs=2), CPU)
     step = Trainer._train_step
@@ -265,7 +268,72 @@ def test_restart_replays_training_exactly(data: Path, tmp_path: Path, monkeypatc
     monkeypatch.setattr(Trainer, "_train_step", spiking_step)
     replayed = Trainer(_config(data, tmp_path / "b", 2, Schedule.CONSTANT, warmup=0), CPU)
     assert replayed.fit().restarts == 1
+    assert (tmp_path / "a" / "steps.csv").read_text() == (tmp_path / "b" / "steps.csv").read_text()
     for (name, a), b in zip(
         straight.model.state_dict().items(), replayed.model.state_dict().values(), strict=True
     ):
         assert torch.allclose(a, b, atol=1e-6), name
+
+
+def _scaled_steps(monkeypatch, factor: float, first: int, count: int) -> list[str]:
+    """Scale the loss of `count` steps from the `first`-th call; return notified subjects."""
+    monkeypatch.setattr("sparse_moe_mlip.train.trainer.SPIKE_GRACE", 0)
+    step, calls, notes = Trainer._train_step, [], []
+
+    def scaled_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        calls.append(self.progress.step)
+        return stats * factor if first <= len(calls) < first + count else stats
+
+    monkeypatch.setattr(Trainer, "_train_step", scaled_step)
+    monkeypatch.setattr(Trainer, "_notify", lambda self, subject, body: notes.append(subject))
+    return notes
+
+
+def test_loss_excursion_warns_without_restarting(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """A sustained excursion below the divergence level is reported once and trained through."""
+    notes = _scaled_steps(monkeypatch, 3, first=5, count=6)
+    cfg = _config(data, tmp_path / "run", 8, warn_patience=3, diverge_patience=4)
+    progress = Trainer(cfg, CPU).fit()
+    assert progress.done
+    assert progress.restarts == 0
+    assert progress.lr_scale == 1
+    assert len(notes) == 1
+    assert notes[0].startswith("loss excursion")
+
+
+def test_divergence_restarts(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """`diverge_patience` steps above the divergence level restart at half the learning rate."""
+    notes = _scaled_steps(monkeypatch, 100, first=5, count=4)
+    cfg = _config(data, tmp_path / "run", 8, warn_patience=2, diverge_patience=4)
+    progress = Trainer(cfg, CPU).fit()
+    assert progress.done
+    assert progress.restarts == 1
+    assert progress.lr_scale == approx(0.5)
+    assert notes[-1].startswith("restart")
+
+
+def test_manual_restart_flag_halves_learning_rate_once(data: Path, tmp_path: Path) -> None:
+    """`smm restart` leaves a flag that the next job applies to the last checkpoint and clears."""
+    cfg = _config(data, tmp_path / "run", 1)
+    Trainer(cfg, CPU).fit()
+    (tmp_path / "run" / RESTART).touch()
+    resumed = Trainer(cfg, CPU).progress
+    assert (resumed.lr_scale, resumed.restarts) == (0.5, 1)
+    assert not (tmp_path / "run" / RESTART).exists()
+    assert (tmp_path / "run" / LAST).exists()
+
+
+def test_logged_loss_averages_steps_in_window(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """Rows after an epoch boundary average only the steps they cover (6 steps, log every 4)."""
+    step = Trainer._train_step
+
+    def unit_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
+        stats = step(self, micro, atoms)
+        return torch.stack([torch.ones_like(stats[0]), stats[1], stats[2]])
+
+    monkeypatch.setattr(Trainer, "_train_step", unit_step)
+    Trainer(_config(data, tmp_path / "run", 3), CPU).fit()
+    with (tmp_path / "run" / "steps.csv").open() as f:
+        losses = [float(row["train_loss"]) for row in csv.DictReader(f)]
+    assert losses == approx([1.0] * len(losses))

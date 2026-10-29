@@ -1,4 +1,4 @@
-"""Command-line interface: `smm train|status|reference|subset|eval|bench`."""
+"""Command-line interface: `smm train|status|restart|reference|subset|eval|bench`."""
 
 import argparse
 import json
@@ -20,10 +20,14 @@ from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.config import Precision, RunConfig
-from sparse_moe_mlip.train.trainer import LAST, train
+from sparse_moe_mlip.train.trainer import LAST, RESTART, train
 
 # Exit code of `smm status` while a run is unfinished, so job scripts can resubmit.
 UNFINISHED = 3
+
+
+def _run_dir(run: Path) -> Path:
+    return RunConfig.from_yaml(run).run.out_dir if run.is_file() else run
 
 
 def _eval(config: Path, weights: Path, split: str | None) -> dict[str, float]:
@@ -84,6 +88,10 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--max-hours", type=float, help="stop and checkpoint after this long")
     p_status = sub.add_parser("status", help=f"exit {UNFINISHED} if a run is unfinished")
     p_status.add_argument("run", type=Path, help="run directory or its YAML config")
+    p_restart = sub.add_parser(
+        "restart", help="rewind a stopped run to its last checkpoint at half the learning rate"
+    )
+    p_restart.add_argument("run", type=Path, help="run directory or its YAML config")
     p_ref = sub.add_parser("reference", help="fit charge/spin-aware reference energies")
     p_ref.add_argument("train", type=Path, help="packed training dataset")
     p_ref.add_argument("out", type=Path, help="output JSON")
@@ -112,11 +120,16 @@ def main(argv: list[str] | None = None) -> None:
         case "train":
             train(args.config, max_hours=args.max_hours)
         case "status":
-            run_dir = RunConfig.from_yaml(args.run).run.out_dir if args.run.is_file() else args.run
-            last = run_dir / LAST
+            last = _run_dir(args.run) / LAST
             done = last.exists() and checkpoint.read_progress(last).done
             print("done" if done else "unfinished")
             raise SystemExit(0 if done else UNFINISHED)
+        case "restart":
+            run_dir = _run_dir(args.run)
+            if not (run_dir / LAST).exists():
+                raise SystemExit(f"no {LAST} in {run_dir}")
+            (run_dir / RESTART).touch()
+            print(f"the next job rewinds to step {checkpoint.read_progress(run_dir / LAST).step}")
         case "reference":
             fit_reference(PackedDataset(args.train)).save(args.out)
         case "subset":

@@ -2,6 +2,8 @@
 
 import csv
 import math
+import os
+import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -27,9 +29,12 @@ from sparse_moe_mlip.train.schedule import lr_multiplier
 
 LAST = "last.pt"
 BEST = "best.pt"
+# Flag file left by `smm restart`: the next job rewinds to LAST at half the learning rate.
+RESTART = "restart"
 # Optimizer steps between walltime checks; every rank must stop at the same step.
 SYNC_EVERY = 50
 # Decay of the running loss average, and steps after a (re)start before it can flag a spike.
+# The average follows only steps below the warning level, so an excursion cannot raise its bar.
 SPIKE_DECAY = 0.99
 SPIKE_GRACE = 200
 
@@ -193,6 +198,7 @@ class Trainer:
         self.loss_avg: float | None = None
         self.steps_since_start = 0
         self.steps_above = 0
+        self.steps_diverged = 0
 
     def _reference(self) -> EnergyReference:
         path = self.cfg.data.reference or self.out / "reference.json"
@@ -206,7 +212,17 @@ class Trainer:
     def _restore(self) -> Progress:
         last = self.out / LAST
         if last.exists():
-            return checkpoint.load(last, self.model, self.opt)
+            progress = checkpoint.load(last, self.model, self.opt)
+            flag = self.out / RESTART
+            if flag.exists():
+                if self.ctx.world > 1:
+                    torch.distributed.barrier()
+                if self.ctx.is_main:
+                    flag.unlink()
+                    print(f"manual restart from step {progress.step}", flush=True)
+                progress.lr_scale /= 2
+                progress.restarts += 1
+            return progress
         if self.cfg.run.init_from is not None:
             state = torch.load(self.cfg.run.init_from, map_location="cpu", weights_only=True)
             missing, unexpected = self.model.load_state_dict(state["model"], strict=False)
@@ -219,11 +235,9 @@ class Trainer:
         if self.ctx.is_main:
             checkpoint.save(self.out / name, self.model, self.opt, self.progress)
 
-    def _spiked(self, stats: Tensor) -> bool:
-        """Report whether this step's loss over all GPUs spikes; otherwise update the average."""
-        factor = self.cfg.optim.spike_factor
-        if factor is None:
-            return False
+    def _unstable(self, stats: Tensor) -> bool:
+        """Report whether this step's loss over all GPUs calls for a restart; warn on excursions."""
+        o = self.cfg.optim
         loss = all_reduce_sum(stats[:1].clone()).item()
         if not math.isfinite(loss):
             return True
@@ -231,12 +245,41 @@ class Trainer:
         if self.loss_avg is None:
             self.loss_avg = loss
             return False
-        if self.steps_since_start > SPIKE_GRACE and loss > factor * self.loss_avg:
+        ratio = loss / self.loss_avg
+        if self.steps_since_start > SPIKE_GRACE and ratio > o.warn_factor:
             self.steps_above += 1
-            return self.steps_above >= self.cfg.optim.spike_patience
-        self.steps_above = 0
+            diverged = o.diverge_factor is not None and ratio > o.diverge_factor
+            self.steps_diverged = self.steps_diverged + 1 if diverged else 0
+            if self.steps_above == o.warn_patience:
+                self._notify(
+                    f"loss excursion at step {self.progress.step}",
+                    f"Loss {ratio:.1f}x its running average for {o.warn_patience} steps at "
+                    f"learning rate {self.opt.param_groups[0]['lr']:.3g}; training continues and "
+                    f"checkpoints wait until it settles. To rewind instead: cancel the job, run "
+                    f"`smm restart {self.cfg.run.out_dir}`, and resubmit.",
+                )
+            return self.steps_diverged >= o.diverge_patience
+        self.steps_above = self.steps_diverged = 0
         self.loss_avg = SPIKE_DECAY * self.loss_avg + (1 - SPIKE_DECAY) * loss
         return False
+
+    def _notify(self, subject: str, body: str) -> None:
+        """Print a message and email it to `SMM_NOTIFY`, if set; mail failures are ignored."""
+        if not self.ctx.is_main:
+            return
+        print(f"{subject}: {body}", flush=True)
+        if address := os.environ.get("SMM_NOTIFY"):
+            job = os.environ.get("SLURM_JOB_NAME", self.out.name)
+            try:
+                subprocess.run(
+                    ["mail", "-s", f"[{job}] {subject}", address],
+                    input=body,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def _restart(self) -> None:
         """Reload the last checkpoint and halve the learning rate from there on.
@@ -246,19 +289,20 @@ class Trainer:
         """
         old = self.progress
         if old.restarts >= self.cfg.optim.max_restarts:
-            raise RuntimeError(f"loss spiked again after {old.restarts} restarts")
+            raise RuntimeError(f"unstable again after {old.restarts} restarts")
         self.progress = checkpoint.load(self.out / LAST, self.model, self.opt)
         self.progress.lr_scale = old.lr_scale / 2
         self.progress.restarts = old.restarts + 1
-        self.loss_avg, self.steps_since_start, self.steps_above = None, 0, 0
+        self.loss_avg, self.steps_since_start = None, 0
+        self.steps_above = self.steps_diverged = 0
         if self.ctx.is_main:
             _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
             _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
-            print(
-                f"loss spike at step {old.step}: restarting from step {self.progress.step} "
-                f"at learning-rate scale {self.progress.lr_scale:g}",
-                flush=True,
-            )
+        self._notify(
+            f"restart at step {old.step}",
+            f"Loss non-finite or diverged; restarted from step {self.progress.step} at "
+            f"learning-rate scale {self.progress.lr_scale:g}.",
+        )
         self._save(LAST)
 
     def _epoch_plan(self, epoch: int) -> tuple[list[np.ndarray], Tensor]:
@@ -402,23 +446,26 @@ class Trainer:
             )
             sums = torch.zeros(3, dtype=torch.float64, device=ctx.device)
             window = torch.zeros_like(sums)
-            steps = 0
+            steps = window_steps = 0
             restarted = False
             for atoms in step_atoms[p.step_in_epoch :].tolist():
                 stats = self._train_step(micro, atoms)
-                if self._spiked(stats):
+                if self._unstable(stats):
                     self._restart()
                     restarted = True
                     break
                 sums += stats
                 window += stats
                 steps += 1
+                window_steps += 1
                 p.step_in_epoch += 1
                 if p.step % cfg.run.log_every == 0:
-                    self._log_steps(window, cfg.run.log_every)
+                    self._log_steps(window, window_steps)
                     window.zero_()
+                    window_steps = 0
                 now = time.monotonic()
-                if now - last_save > 60 * cfg.run.checkpoint_minutes:
+                calm = self.steps_above == 0
+                if calm and now - last_save > 60 * cfg.run.checkpoint_minutes:
                     self._save(LAST)
                     last_save = now
                 if limit is not None and p.step_in_epoch % SYNC_EVERY == 0:
