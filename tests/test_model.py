@@ -6,16 +6,34 @@ import torch
 from numpy.testing import assert_allclose
 from pytest import mark
 
-from sparse_moe_mlip.model import AtomTransformer, BlockStyle, ChargeSpin, ModelConfig, Routing
+from sparse_moe_mlip.model import (
+    AtomTransformer,
+    BlockStyle,
+    ChargeSpin,
+    Embedding,
+    Init,
+    ModelConfig,
+    Routing,
+)
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN
-from sparse_moe_mlip.model.transformer import Block
+from sparse_moe_mlip.model.transformer import Block, GatedMLP
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
 EMBED = replace(TINY, charge_spin=ChargeSpin.EMBED)
+KREIMAN = replace(
+    TINY,
+    ffn_matched=False,
+    head_mult=4,
+    bias=True,
+    embedding=Embedding.CONCAT,
+    registers=8,
+    init=Init.NORMAL,
+)
 VARIANTS = [
     TINY,
     EMBED,
+    KREIMAN,
     replace(TINY, block=BlockStyle.CLASSIC, charge_spin=ChargeSpin.EMBED),
     replace(TINY, charge_spin=ChargeSpin.NONE),
 ]
@@ -227,3 +245,54 @@ def test_global_feed_forward_counts_as_active() -> None:
     blocks = [m for m in model.modules() if isinstance(m, Block)]
     routed = sum(p.numel() for blk in blocks for p in blk.ffn.parameters())
     assert total - active == routed - routed // TINY.experts
+
+
+def test_kreiman_widths_follow_released_code() -> None:
+    """Full-width SwiGLU experts and 4d-wide gated heads, with biases, as in their 1B config."""
+    model = AtomTransformer(KREIMAN)
+    block, head = model.blocks[0], model.energy_head
+    assert isinstance(block, Block)
+    assert isinstance(head, GatedMLP)
+    d = KREIMAN.d
+    assert tuple(block.ffn.W1.shape) == (KREIMAN.experts, d, 2 * KREIMAN.ffn_mult * d)
+    assert block.ffn.b1 is not None
+    assert block.qkv.bias is not None
+    assert head.hidden.weight.shape == (2 * 4 * d, d)
+    assert head.hidden.bias is not None
+
+
+def test_concat_embedding_splits_width_in_thirds() -> None:
+    """Atom token, coordinate map, and element embedding fill the width side by side."""
+    model = AtomTransformer(replace(TINY, d=20, embedding=Embedding.CONCAT))
+    assert model.atom_token.shape == (6,)
+    assert model.embed.weight.shape == (TINY.num_elements, 6)
+    assert model.coord.weight.shape == (8, 3)
+    energy, forces = model(WATER_Z, WATER_POS, WATER_MASK)
+    assert energy.shape == (1,)
+    assert forces.shape == (1, 4, 3)
+
+
+def test_normal_init_matches_huggingface() -> None:
+    """Weights start normal with standard deviation 0.02, biases at zero, padding row zero."""
+    model = AtomTransformer(replace(KREIMAN, d=64, heads=4))
+    block = model.blocks[0]
+    assert isinstance(block, Block)
+    assert block.qkv.bias is not None
+    assert abs(block.ffn.W1.std().item() - 0.02) < 0.002
+    assert abs(block.qkv.weight.std().item() - 0.02) < 0.002
+    assert block.qkv.bias.abs().max() == 0
+    assert model.embed.weight[0].abs().max() == 0
+
+
+def test_registers_join_the_global_tokens() -> None:
+    """Registers sit after charge and spin and share their feed-forward layer."""
+    model = AtomTransformer(KREIMAN)
+    seen = []
+    block = model.blocks[0]
+    assert isinstance(block, Block)
+    layer = block.global_ffn
+    assert layer is not None
+    layer.register_forward_hook(lambda m, args, out: seen.append(args[0].shape[0]))
+    model(WATER_Z, WATER_POS, WATER_MASK)
+    assert KREIMAN.globals == 10
+    assert seen == [10]
