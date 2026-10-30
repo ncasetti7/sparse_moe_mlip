@@ -298,6 +298,50 @@ def test_fp32_norm_matches_float32_under_bf16_autocast() -> None:
     assert isinstance(model.blocks[0].n1, FullPrecisionRMSNorm)
 
 
+KREIMAN_CODE = replace(
+    KREIMAN,
+    charge_spin=ChargeSpin.DISCRETE,
+    shared_ffn=True,
+    readout_norm=True,
+    norm_eps=1e-6,
+    experts=1,
+)
+
+
+def test_discrete_charge_spin_separates_states() -> None:
+    """Each charge gets its own learned token, so charges +1 and -1 give different energies."""
+    model = AtomTransformer(KREIMAN_CODE).eval()
+    spin = torch.ones(1)
+    plus, _ = model(WATER_Z, WATER_POS, WATER_MASK, torch.ones(1), spin)
+    minus, _ = model(WATER_Z, WATER_POS, WATER_MASK, -torch.ones(1), spin)
+    assert KREIMAN_CODE.globals == 10
+    assert not torch.allclose(plus, minus)
+
+
+def test_shared_ffn_serves_global_tokens() -> None:
+    """With `shared_ffn`, the main feed-forward layer updates global tokens and atoms alike."""
+    model = AtomTransformer(KREIMAN_CODE)
+    block = model.blocks[0]
+    assert isinstance(block, Block)
+    assert block.global_ffn is None
+    seen = []
+    block.ffn.register_forward_hook(lambda m, args, out: seen.append(args[0].shape[0]))
+    model(WATER_Z, WATER_POS, WATER_MASK)
+    assert seen == [KREIMAN_CODE.globals + 3]
+
+
+def test_readout_norm_feeds_both_heads() -> None:
+    """Two stacked norms with the configured epsilon replace the per-head norms."""
+    model = AtomTransformer(KREIMAN_CODE)
+    assert model.readout is not None
+    assert all(isinstance(n, nn.RMSNorm) and n.eps == 1e-6 for n in model.readout)
+    assert not hasattr(model, "enorm")
+    assert not any(isinstance(m, nn.RMSNorm) for m in model.force_head)
+    energy, forces = model(WATER_Z, WATER_POS, WATER_MASK)
+    assert energy.shape == (1,)
+    assert forces.shape == (1, 4, 3)
+
+
 def test_registers_join_the_global_tokens() -> None:
     """Registers sit after charge and spin and share their feed-forward layer."""
     model = AtomTransformer(KREIMAN)

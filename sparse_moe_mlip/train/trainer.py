@@ -21,10 +21,12 @@ from sparse_moe_mlip.data.packed import Batch, PackedDataset, epoch_batches
 from sparse_moe_mlip.data.reference import EnergyReference, fit_reference
 from sparse_moe_mlip.eval.metrics import evaluate
 from sparse_moe_mlip.model import AtomTransformer
+from sparse_moe_mlip.model.moe import ExpertFFN
 from sparse_moe_mlip.train import checkpoint
 from sparse_moe_mlip.train.checkpoint import Progress
 from sparse_moe_mlip.train.config import (
     Loss,
+    MuonStyle,
     Optimizer,
     OptimSection,
     Precision,
@@ -188,14 +190,22 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
     Returns:
         AdamW over every parameter, or Muon over the blocks' weight matrices plus AdamW
     """
-    linear, stacked, rest, exempt = [], [], [], []
+    kreiman = o.muon_style == MuonStyle.KREIMAN
+    gated = {f"{n}.W1" for n, m in model.named_modules() if isinstance(m, ExpertFFN) and m.gated}
+    muon_groups: dict[tuple[bool, int], list[Tensor]] = {}
+    rest, exempt = [], []
     for name, p in model.named_parameters():
         if not o.decay_vectors and _is_vector(name, p):
             exempt.append(p)
         elif o.optimizer == Optimizer.ADAMW or not name.startswith("blocks.") or p.ndim < 2:
             rest.append(p)
         else:
-            (linear if p.ndim == 2 else stacked).append(p)
+            split = 1
+            if kreiman and name.endswith("qkv.weight"):
+                split = 3
+            elif kreiman and name in gated:
+                split = 2
+            muon_groups.setdefault((p.ndim > 2, split), []).append(p)
     adamw = [
         {"params": rest, "lr": o.lr, "weight_decay": o.weight_decay},
         {"params": exempt, "lr": o.lr, "weight_decay": 0.0},
@@ -206,8 +216,10 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
     muon = {"lr": o.muon_lr, "weight_decay": o.muon_weight_decay, "muon": True}
     groups = [
         *adamw,
-        {"params": linear, **muon},
-        {"params": stacked, **muon, "in_out": True},
+        *(
+            {"params": ps, **muon, "in_out": in_out, "split": split, "moonlight": kreiman}
+            for (in_out, split), ps in sorted(muon_groups.items())
+        ),
     ]
     return MuonAdamW(g for g in groups if g["params"])
 

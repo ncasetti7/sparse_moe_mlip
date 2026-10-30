@@ -46,6 +46,21 @@ class Optimizer(StrEnum):
     MUON = "muon"
 
 
+class MuonStyle(StrEnum):
+    """How Muon shapes each weight matrix's update.
+
+    `KELLER` follows Jordan et al.'s reference: each stored matrix is orthogonalized whole and
+    its update scaled by sqrt(max(1, out / in)). `KREIMAN` follows the Moonlight-style kernel
+    Kreiman et al.'s released code runs (motif-technologies/optimizer): fused projections (query,
+    key, value; SwiGLU gate and value) are orthogonalized as the separate matrices they replace,
+    each update scaled by 0.2 sqrt(max(rows, cols)) so its size matches AdamW's; their code gives
+    AdamW the same learning rate, so set `lr` to `muon_lr`.
+    """
+
+    KELLER = "keller"
+    KREIMAN = "kreiman"
+
+
 class TargetScaling(StrEnum):
     """Loss units.
 
@@ -89,6 +104,9 @@ class ModelSection(_Strict):
     registers: int = Field(0, ge=0)
     init: Init = Init.DEFAULT
     norm_fp32: bool = False
+    norm_eps: float | None = None
+    shared_ffn: bool = False
+    readout_norm: bool = False
 
     def build(self) -> ModelConfig:
         """Convert to the model's configuration.
@@ -170,6 +188,7 @@ class OptimSection(_Strict):
     weight_decay: float = 1e-3
     muon_lr: float = 0.01
     muon_weight_decay: float = 1e-4
+    muon_style: MuonStyle = MuonStyle.KELLER
     decay_vectors: bool = True
     epochs: int = 100
     warmup_fraction: float = Field(0.1, ge=0, lt=1)

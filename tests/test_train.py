@@ -396,6 +396,54 @@ def test_steps_log_gradient_and_parameter_norms(data: Path, tmp_path: Path) -> N
         assert float(row["param_norm"]) > 0
 
 
+def _motif_muon_step(w: torch.Tensor, buf: torch.Tensor, g: torch.Tensor, lr: float) -> None:
+    """One step of motif-technologies/optimizer's Muon on a single matrix (its `base` path)."""
+    buf.mul_(0.95).add_(g)
+    x = g.add(buf, alpha=0.95)
+    tall = x.size(0) > x.size(1)
+    x = (x.T if tall else x) / ((x.T if tall else x).norm() + 1e-7)
+    x = x.bfloat16()
+    for _ in range(5):
+        a = x @ x.T
+        x = torch.addmm(x, torch.addmm(a, a, a, alpha=2.0315, beta=-4.7750), x, beta=3.4445)
+    u = (x.T if tall else x).float()
+    w.mul_(1 - lr * 1e-4)
+    w.add_(u, alpha=-lr * 0.2 * max(w.shape) ** 0.5)
+
+
+def test_kreiman_muon_matches_motif_kernel_on_separate_projections() -> None:
+    """Fused query/key/value under `muon_style: kreiman` moves like the kernel's three matrices."""
+    torch.manual_seed(0)
+    d = 8
+    model = AtomTransformer(ModelConfig(d=d, heads=2, layers=1, experts=1))
+    o = OptimSection(optimizer="muon", muon_style="kreiman", lr=0.01, muon_lr=0.01)
+    opt = build_optimizer(model, o)
+    qkv = dict(model.named_parameters())["blocks.0.qkv.weight"]
+    ref = [w.detach().clone() for w in qkv.detach().chunk(3)]
+    bufs = [torch.zeros_like(w) for w in ref]
+    for _ in range(3):
+        grad = torch.randn_like(qkv)
+        for p in model.parameters():
+            p.grad = torch.zeros_like(p)
+        qkv.grad = grad.clone()
+        opt.step()
+        for w, buf, g in zip(ref, bufs, grad.chunk(3), strict=True):
+            _motif_muon_step(w, buf, g, 0.01)
+    assert torch.allclose(qkv.detach(), torch.cat(ref), atol=2e-3, rtol=0)
+
+
+def test_kreiman_muon_splits_fused_projections() -> None:
+    """Query/key/value split in three and gated first layers in two; others stay whole."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2))
+    opt = build_optimizer(model, OptimSection(optimizer="muon", muon_style="kreiman"))
+    names = {id(p): n for n, p in model.named_parameters()}
+    split = {names[id(p)]: g["split"] for g in opt.param_groups if g["muon"] for p in g["params"]}
+    assert split["blocks.0.qkv.weight"] == 3
+    assert split["blocks.0.ffn.W1"] == split["blocks.0.global_ffn.W1"] == 2
+    assert split["blocks.0.ffn.W2"] == split["blocks.0.o.weight"] == 1
+    assert all(g["moonlight"] for g in opt.param_groups if g["muon"])
+
+
 def test_auxiliary_adamw_matches_torch() -> None:
     """MuonAdamW's AdamW groups take the same steps as `torch.optim.AdamW`."""
     torch.manual_seed(0)

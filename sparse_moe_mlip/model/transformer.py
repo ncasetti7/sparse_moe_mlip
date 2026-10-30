@@ -60,12 +60,15 @@ class ChargeSpin(StrEnum):
 
     `EMBED` adds a learned embedding per charge and per multiplicity to every atom. `TOKENS`
     adds two tokens to the sequence whose embeddings shift linearly with charge and
-    multiplicity, the continuous encoding Kreiman et al. found stabilized training.
+    multiplicity, the continuous encoding Kreiman et al.'s paper describes. `DISCRETE` adds two
+    tokens, each a learned embedding per value plus a linear map of the raw value, as their
+    released code does.
     """
 
     NONE = "none"
     EMBED = "embed"
     TOKENS = "tokens"
+    DISCRETE = "discrete"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +94,10 @@ class ModelConfig:
         registers: extra learned tokens every atom can attend to
         init: weight initialization
         norm_fp32: compute RMSNorm in float32 under bf16 autocast, as Hugging Face's LLaMA does
+        norm_eps: RMSNorm epsilon (None is PyTorch's default, the dtype's machine epsilon)
+        shared_ffn: global tokens use the main feed-forward layer, as atoms with atomic number 0
+        readout_norm: a final RMSNorm and a pre-readout RMSNorm feed both output heads, in place
+            of a norm per head, as in Kreiman et al.'s released code
     """
 
     d: int = 512
@@ -111,11 +118,15 @@ class ModelConfig:
     registers: int = 0
     init: Init = Init.DEFAULT
     norm_fp32: bool = False
+    norm_eps: float | None = None
+    shared_ffn: bool = False
+    readout_norm: bool = False
 
     @property
     def globals(self) -> int:
         """Tokens ahead of the atoms: charge and spin tokens, then registers."""
-        return (GLOBAL_TOKENS if self.charge_spin == ChargeSpin.TOKENS else 0) + self.registers
+        tokens = self.charge_spin in {ChargeSpin.TOKENS, ChargeSpin.DISCRETE}
+        return (GLOBAL_TOKENS if tokens else 0) + self.registers
 
     def to_dict(self) -> dict[str, int | str | bool]:
         """Return a serializable copy of the configuration.
@@ -146,7 +157,8 @@ class FullPrecisionRMSNorm(nn.RMSNorm):
 def _norm(cfg: ModelConfig) -> nn.Module:
     if cfg.block == BlockStyle.CLASSIC:
         return nn.LayerNorm(cfg.d)
-    return FullPrecisionRMSNorm(cfg.d) if cfg.norm_fp32 else nn.RMSNorm(cfg.d)
+    rms = FullPrecisionRMSNorm if cfg.norm_fp32 else nn.RMSNorm
+    return rms(cfg.d, eps=cfg.norm_eps)
 
 
 class GatedMLP(nn.Module):
@@ -183,7 +195,8 @@ class Block(nn.Module):
     """Pre-norm transformer block: all-token attention, then the feed-forward layers.
 
     Atoms go to their routed expert. Global tokens (charge, spin, registers) share a dense
-    feed-forward layer of their own, hidden width `d`, so no atom expert serves them.
+    feed-forward layer of their own, hidden width `d`, so no atom expert serves them, unless
+    `shared_ffn` sends them through the main layer as atomic number 0.
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
@@ -212,8 +225,11 @@ class Block(nn.Module):
             bias=bias,
         )
         self.globals = cfg.globals
+        self.shared = cfg.shared_ffn
         self.global_ffn = (
-            ExpertFFN(cfg.d, cfg.d, 1, gated=llama, bias=bias) if self.globals else None
+            ExpertFFN(cfg.d, cfg.d, 1, gated=llama, bias=bias)
+            if self.globals and not self.shared
+            else None
         )
 
     def forward(  # ty: ignore[invalid-mutable-override]
@@ -247,7 +263,8 @@ class Block(nn.Module):
                 b, self.globals, d
             )
         atoms = mask.clone()
-        atoms[:, : self.globals] = False
+        if not self.shared:
+            atoms[:, : self.globals] = False
         real = atoms.reshape(-1)
         flat = update.reshape(b * n, d)
         flat[real] = self.ffn(h.reshape(b * n, d)[real], z.reshape(-1)[real]).to(flat.dtype)
@@ -287,6 +304,11 @@ class AtomTransformer(nn.Module):
                 self.spin_embed = nn.Embedding(MAX_SPIN + 1, cfg.d)
                 nn.init.zeros_(self.charge_embed.weight)
                 nn.init.zeros_(self.spin_embed.weight)
+            case ChargeSpin.DISCRETE:
+                self.charge_embed = nn.Embedding(2 * MAX_ABS_CHARGE + 1, cfg.d)
+                self.spin_embed = nn.Embedding(MAX_SPIN + 1, cfg.d)
+                self.charge_value = nn.Linear(1, cfg.d, bias=False)
+                self.spin_value = nn.Linear(1, cfg.d, bias=False)
             case ChargeSpin.TOKENS:
                 self.charge_token = nn.Parameter(torch.randn(cfg.d))
                 self.spin_token = nn.Parameter(torch.randn(cfg.d))
@@ -295,16 +317,25 @@ class AtomTransformer(nn.Module):
         if cfg.registers:
             self.register_tokens = nn.Parameter(torch.randn(cfg.registers, cfg.d))
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.layers))
-        self.enorm = _norm(cfg)
+        self.readout = nn.Sequential(_norm(cfg), _norm(cfg)) if cfg.readout_norm else None
+        if self.readout is None:
+            self.enorm = _norm(cfg)
+        force_layers: list[nn.Module]
         if cfg.block == BlockStyle.CLASSIC:
             self.energy_head: nn.Module = nn.Linear(cfg.d, 1)
-            force_layers = [nn.Linear(cfg.d, cfg.d), nn.SiLU(), nn.Linear(cfg.d, 3)]
+            force_layers: list[nn.Module] = [
+                nn.Linear(cfg.d, cfg.d),
+                nn.SiLU(),
+                nn.Linear(cfg.d, 3),
+            ]
         else:
             hidden = cfg.head_mult * cfg.d
             self.energy_head = GatedMLP(cfg.d, 1, hidden, cfg.bias)
             force_layers = [GatedMLP(cfg.d, 3, hidden, cfg.bias)]
         if cfg.direct_forces:
-            self.force_head = nn.Sequential(_norm(cfg), *force_layers)
+            if self.readout is None:
+                force_layers.insert(0, _norm(cfg))
+            self.force_head = nn.Sequential(*force_layers)
         if cfg.init == Init.NORMAL:
             self._init_normal()
 
@@ -352,14 +383,22 @@ class AtomTransformer(nn.Module):
 
         Missing charge and spin mean a neutral singlet.
 
-        Charge is scaled by `MAX_ABS_CHARGE` and multiplicity minus one by `MAX_SPIN - 1`, so
-        the extreme OMol25 states sit at magnitude 1.
+        For `TOKENS`, charge is scaled by `MAX_ABS_CHARGE` and multiplicity minus one by
+        `MAX_SPIN - 1`, so the extreme OMol25 states sit at magnitude 1; `DISCRETE` feeds the raw
+        values to its linear maps.
         """
         b = x.shape[0]
         tokens = []
+        q = x.new_zeros(b) if charge is None else charge.to(x.dtype)
+        s = x.new_ones(b) if spin is None else spin.to(x.dtype)
+        if self.cfg.charge_spin == ChargeSpin.DISCRETE:
+            qi = (q.clamp(-MAX_ABS_CHARGE, MAX_ABS_CHARGE) + MAX_ABS_CHARGE).long()
+            si = s.clamp(0, MAX_SPIN).long()
+            tokens += [
+                self.charge_embed(qi) + self.charge_value(q[:, None]),
+                self.spin_embed(si) + self.spin_value(s[:, None]),
+            ]
         if self.cfg.charge_spin == ChargeSpin.TOKENS:
-            q = x.new_zeros(b) if charge is None else charge.to(x.dtype)
-            s = x.new_ones(b) if spin is None else spin.to(x.dtype)
             tokens += [
                 self.charge_token + self.charge_value((q / MAX_ABS_CHARGE)[:, None]),
                 self.spin_token + self.spin_value(((s - 1) / (MAX_SPIN - 1))[:, None]),
@@ -371,7 +410,8 @@ class AtomTransformer(nn.Module):
     def _energy(self, x: Tensor, mask: Tensor) -> Tensor:
         with torch.autocast(x.device.type, enabled=False):
             x = _full_precision(x)
-            return (self.energy_head(self.enorm(x)) * mask[..., None].to(x.dtype)).sum((1, 2))
+            h = self.enorm(x) if self.readout is None else self.readout(x)
+            return (self.energy_head(h) * mask[..., None].to(x.dtype)).sum((1, 2))
 
     def forward(  # ty: ignore[invalid-mutable-override]
         self,
@@ -399,7 +439,8 @@ class AtomTransformer(nn.Module):
             x = self._features(z, pos, mask, charge, spin)
             with torch.autocast(x.device.type, enabled=False):
                 x_full = _full_precision(x)
-                forces = self.force_head(x_full) * mask[..., None].to(x_full.dtype)
+                h = x_full if self.readout is None else self.readout(x_full)
+                forces = self.force_head(h) * mask[..., None].to(x_full.dtype)
             return self._energy(x, mask), forces
         # Training differentiates the forces, and only the math attention kernel has a double
         # backward.
