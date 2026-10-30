@@ -5,6 +5,7 @@ from dataclasses import replace
 import torch
 from numpy.testing import assert_allclose
 from pytest import mark
+from torch import nn
 
 from sparse_moe_mlip.model import (
     AtomTransformer,
@@ -17,7 +18,7 @@ from sparse_moe_mlip.model import (
 )
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN
-from sparse_moe_mlip.model.transformer import Block, GatedMLP
+from sparse_moe_mlip.model.transformer import Block, FullPrecisionRMSNorm, GatedMLP
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
 EMBED = replace(TINY, charge_spin=ChargeSpin.EMBED)
@@ -282,6 +283,19 @@ def test_normal_init_matches_huggingface() -> None:
     assert abs(block.qkv.weight.std().item() - 0.02) < 0.002
     assert block.qkv.bias.abs().max() == 0
     assert model.embed.weight[0].abs().max() == 0
+
+
+def test_fp32_norm_matches_float32_under_bf16_autocast() -> None:
+    """`norm_fp32` gives float32 RMSNorm results under bf16 autocast, in the input's dtype."""
+    torch.manual_seed(0)
+    x = torch.randn(4, 64).bfloat16() * 100
+    norm = FullPrecisionRMSNorm(64)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = norm(x)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, nn.RMSNorm(64)(x.float()).bfloat16())
+    model = AtomTransformer(replace(KREIMAN, norm_fp32=True))
+    assert isinstance(model.blocks[0].n1, FullPrecisionRMSNorm)
 
 
 def test_registers_join_the_global_tokens() -> None:

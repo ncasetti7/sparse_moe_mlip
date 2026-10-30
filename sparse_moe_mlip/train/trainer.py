@@ -173,6 +173,11 @@ def target_scales(ds: PackedDataset, offset: np.ndarray, seed: int = 0) -> tuple
     return float(forces.std()), float(energy.std())
 
 
+def _is_vector(name: str, p: Tensor) -> bool:
+    """Report whether a parameter is a bias or norm gain, which Hugging Face exempts from decay."""
+    return p.ndim < 2 or name.rsplit(".", 1)[-1] in {"bias", "b1", "b2"}
+
+
 def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
     """Create the configured optimizer; every parameter group records its `base_lr`.
 
@@ -183,18 +188,24 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
     Returns:
         AdamW over every parameter, or Muon over the blocks' weight matrices plus AdamW
     """
-    if o.optimizer == Optimizer.ADAMW:
-        groups = [{"params": list(model.parameters()), "base_lr": o.lr}]
-        return torch.optim.AdamW(groups, lr=o.lr, weight_decay=o.weight_decay)
-    linear, stacked, rest = [], [], []
+    linear, stacked, rest, exempt = [], [], [], []
     for name, p in model.named_parameters():
-        if not name.startswith("blocks.") or p.ndim < 2:
+        if not o.decay_vectors and _is_vector(name, p):
+            exempt.append(p)
+        elif o.optimizer == Optimizer.ADAMW or not name.startswith("blocks.") or p.ndim < 2:
             rest.append(p)
         else:
             (linear if p.ndim == 2 else stacked).append(p)
+    adamw = [
+        {"params": rest, "lr": o.lr, "weight_decay": o.weight_decay},
+        {"params": exempt, "lr": o.lr, "weight_decay": 0.0},
+    ]
+    if o.optimizer == Optimizer.ADAMW:
+        groups = [{**g, "base_lr": o.lr} for g in adamw if g["params"]]
+        return torch.optim.AdamW(groups, lr=o.lr, weight_decay=o.weight_decay)
     muon = {"lr": o.muon_lr, "weight_decay": o.muon_weight_decay, "muon": True}
     groups = [
-        {"params": rest, "lr": o.lr, "weight_decay": o.weight_decay},
+        *adamw,
         {"params": linear, **muon},
         {"params": stacked, **muon, "in_out": True},
     ]
@@ -262,6 +273,8 @@ class Trainer:
         self.total_steps = cfg.optim.epochs * self.steps_per_epoch
         self.warmup_steps = math.ceil(cfg.optim.warmup_fraction * self.total_steps)
         self.bf16 = cfg.run.precision == Precision.BF16
+        torch.set_float32_matmul_precision("high")
+        self.grad_norms = torch.zeros(2, device=ctx.device)
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
         self.loss_avg: float | None = None
         self.steps_since_start = 0
@@ -415,17 +428,26 @@ class Trainer:
         print(" ".join(f"{k}={v:.5g}" for k, v in row.items()), flush=True)
 
     def _log_steps(self, window: Tensor, steps: int) -> None:
-        """Append training metrics averaged over the last `steps` optimizer steps."""
+        """Append training metrics averaged over the last `steps` optimizer steps.
+
+        `grad_norm` is the mean pre-clipping gradient norm over those steps, `grad_norm_max` the
+        largest, and `param_norm` the norm of all parameters at the logging step.
+        """
         loss, force_abs, comps = all_reduce_sum(window.clone()).tolist()
         if not self.ctx.is_main:
             return
         p = self.progress
+        grad_sum, grad_max = self.grad_norms.tolist()
+        params = torch.stack([q.detach().float().norm() for q in self.model.parameters()])
         row = {
             "step": p.step,
             "epoch": p.epoch + p.step_in_epoch / self.steps_per_epoch,
             "lr": self.opt.param_groups[0]["lr"],
             "train_loss": loss / steps,
             "train_force_mae": 1000 * force_abs / comps,
+            "grad_norm": grad_sum / steps,
+            "grad_norm_max": grad_max,
+            "param_norm": float(params.norm()),
         }
         if self.ctx.device.type == "cuda":
             row["peak_gb"] = torch.cuda.max_memory_allocated(self.ctx.device) / 1e9
@@ -437,7 +459,7 @@ class Trainer:
                 writer.writeheader()
             writer.writerow(row)
         if self.tb is not None:
-            for k in ("lr", "train_loss", "train_force_mae"):
+            for k in ("lr", "train_loss", "train_force_mae", "grad_norm", "param_norm"):
                 self.tb.add_scalar(f"steps/{k}", row[k], p.step)
 
     def _rotate(self, batch: Batch) -> Batch:
@@ -486,8 +508,10 @@ class Trainer:
                 )
                 (loss * self.ctx.world).backward()
             stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
-        if cfg.optim.grad_clip > 0:
-            nn.utils.clip_grad_norm_(self.model.parameters(), cfg.optim.grad_clip)
+        clip = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else math.inf
+        norm = nn.utils.clip_grad_norm_(self.model.parameters(), clip).float()
+        self.grad_norms[0] += norm
+        self.grad_norms[1] = torch.maximum(self.grad_norms[1], norm)
         self.opt.step()
         self.progress.step += 1
         return stats
@@ -516,6 +540,7 @@ class Trainer:
             )
             sums = torch.zeros(3, dtype=torch.float64, device=ctx.device)
             window = torch.zeros_like(sums)
+            self.grad_norms.zero_()
             steps = window_steps = 0
             restarted = False
             for atoms in step_atoms[p.step_in_epoch :].tolist():
@@ -532,6 +557,7 @@ class Trainer:
                 if p.step % cfg.run.log_every == 0:
                     self._log_steps(window, window_steps)
                     window.zero_()
+                    self.grad_norms.zero_()
                     window_steps = 0
                 now = time.monotonic()
                 calm = self.steps_above == 0
