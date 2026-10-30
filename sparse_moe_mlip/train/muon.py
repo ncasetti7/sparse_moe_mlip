@@ -65,9 +65,11 @@ class MuonAdamW(torch.optim.Optimizer):
     """Muon for groups with `muon: True`, AdamW for the others.
 
     Muon groups hold matrices stored as (out, in), like `nn.Linear` weights, or with
-    `in_out: True` as (..., in, out), like stacked expert weights; each matrix is orthogonalized
-    on its own and its update scaled by sqrt(max(1, out / in)), as in the reference
-    implementation. Every group keeps its starting learning rate as `base_lr`.
+    `in_out: True` as (..., in, out), like stacked expert weights. `split: n` cuts each matrix's
+    output dimension into `n` equal blocks orthogonalized separately, for fused projections.
+    Each block's update is scaled by sqrt(max(1, out / in)), as in the reference implementation,
+    or with `moonlight: True` by 0.2 sqrt(max(out, in)), as in Moonlight-style kernels. Every
+    group keeps its starting learning rate as `base_lr`.
 
     Orthogonalization costs grow with total, not active, parameters, so under data parallelism
     each rank orthogonalizes a balanced share of the matrices and broadcasts the updates;
@@ -92,7 +94,8 @@ class MuonAdamW(torch.optim.Optimizer):
             eps: AdamW denominator offset
             ns_steps: Newton-Schulz iterations
         """
-        groups = [{"muon": False, "in_out": False, **g, "base_lr": g["lr"]} for g in groups]
+        defaults = {"muon": False, "in_out": False, "split": 1, "moonlight": False}
+        groups = [{**defaults, **g, "base_lr": g["lr"]} for g in groups]
         super().__init__(groups, {"momentum": momentum, "betas": betas, "eps": eps})
         self.ns_steps = ns_steps
 
@@ -112,17 +115,27 @@ class MuonAdamW(torch.optim.Optimizer):
                     self._adamw(p, group)
         owners = balance([p.numel() for p, _, _ in muon], world)
         updates = [
-            orthogonalize(g, self.ns_steps)
+            self._direction(g, group)
             if owner == rank
             else torch.empty_like(g, dtype=torch.bfloat16)
-            for (_, _, g), owner in zip(muon, owners, strict=True)
+            for (_, group, g), owner in zip(muon, owners, strict=True)
         ]
         for (p, group, _), owner, update in zip(muon, owners, updates, strict=True):
             if world > 1:
                 dist.broadcast(update, src=owner)
             fan_in, fan_out = p.shape[-2:] if group["in_out"] else p.shape[-2:][::-1]
+            fan_out //= group.get("split", 1)
+            if group.get("moonlight", False):
+                scale = 0.2 * max(fan_in, fan_out) ** 0.5
+            else:
+                scale = max(1.0, fan_out / fan_in) ** 0.5
             p.mul_(1 - group["lr"] * group["weight_decay"])
-            p.add_(update.to(p.dtype), alpha=-group["lr"] * max(1.0, fan_out / fan_in) ** 0.5)
+            p.add_(update.to(p.dtype), alpha=-group["lr"] * scale)
+
+    def _direction(self, g: Tensor, group: dict[str, Any]) -> Tensor:
+        out_dim = -1 if group["in_out"] else -2
+        blocks = g.chunk(group.get("split", 1), dim=out_dim)
+        return torch.cat([orthogonalize(b, self.ns_steps) for b in blocks], dim=out_dim)
 
     def _momentum(self, p: Tensor, group: dict[str, Any]) -> Tensor:
         state = self.state[p]
