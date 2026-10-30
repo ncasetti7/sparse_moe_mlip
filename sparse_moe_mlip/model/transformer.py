@@ -90,6 +90,7 @@ class ModelConfig:
         embedding: how element and coordinates form an atom token
         registers: extra learned tokens every atom can attend to
         init: weight initialization
+        norm_fp32: compute RMSNorm in float32 under bf16 autocast, as Hugging Face's LLaMA does
     """
 
     d: int = 512
@@ -109,6 +110,7 @@ class ModelConfig:
     embedding: Embedding = Embedding.SUM
     registers: int = 0
     init: Init = Init.DEFAULT
+    norm_fp32: bool = False
 
     @property
     def globals(self) -> int:
@@ -128,8 +130,23 @@ def _full_precision(x: Tensor) -> Tensor:
     return x.float() if x.dtype in {torch.bfloat16, torch.float16} else x
 
 
-def _norm(block: BlockStyle, d: int) -> nn.Module:
-    return nn.LayerNorm(d) if block == BlockStyle.CLASSIC else nn.RMSNorm(d)
+class FullPrecisionRMSNorm(nn.RMSNorm):
+    """RMSNorm computed in float32 whatever the input precision, returned in the input's dtype."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Normalize `x` in float32.
+
+        Returns:
+            Normalized `x` in its own dtype
+        """
+        with torch.autocast(x.device.type, enabled=False):
+            return super().forward(x.float()).to(x.dtype)
+
+
+def _norm(cfg: ModelConfig) -> nn.Module:
+    if cfg.block == BlockStyle.CLASSIC:
+        return nn.LayerNorm(cfg.d)
+    return FullPrecisionRMSNorm(cfg.d) if cfg.norm_fp32 else nn.RMSNorm(cfg.d)
 
 
 class GatedMLP(nn.Module):
@@ -179,8 +196,8 @@ class Block(nn.Module):
         self.heads = cfg.heads
         llama = cfg.block == BlockStyle.LLAMA
         bias = not llama or cfg.bias
-        self.n1 = _norm(cfg.block, cfg.d)
-        self.n2 = _norm(cfg.block, cfg.d)
+        self.n1 = _norm(cfg)
+        self.n2 = _norm(cfg)
         self.qkv = nn.Linear(cfg.d, 3 * cfg.d, bias=bias)
         self.o = nn.Linear(cfg.d, cfg.d, bias=bias)
         self.ffn = ExpertFFN(
@@ -278,7 +295,7 @@ class AtomTransformer(nn.Module):
         if cfg.registers:
             self.register_tokens = nn.Parameter(torch.randn(cfg.registers, cfg.d))
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.layers))
-        self.enorm = _norm(cfg.block, cfg.d)
+        self.enorm = _norm(cfg)
         if cfg.block == BlockStyle.CLASSIC:
             self.energy_head: nn.Module = nn.Linear(cfg.d, 1)
             force_layers = [nn.Linear(cfg.d, cfg.d), nn.SiLU(), nn.Linear(cfg.d, 3)]
@@ -287,7 +304,7 @@ class AtomTransformer(nn.Module):
             self.energy_head = GatedMLP(cfg.d, 1, hidden, cfg.bias)
             force_layers = [GatedMLP(cfg.d, 3, hidden, cfg.bias)]
         if cfg.direct_forces:
-            self.force_head = nn.Sequential(_norm(cfg.block, cfg.d), *force_layers)
+            self.force_head = nn.Sequential(_norm(cfg), *force_layers)
         if cfg.init == Init.NORMAL:
             self._init_normal()
 

@@ -372,6 +372,30 @@ def test_muon_takes_block_matrices_and_adamw_the_rest() -> None:
     assert opt.param_groups[0]["base_lr"] == OptimSection().lr
 
 
+def test_vector_decay_exemption_matches_huggingface() -> None:
+    """With `decay_vectors: false`, biases and norm gains skip decay; weight matrices keep it."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2, bias=True))
+    for optimizer in ("adamw", "muon"):
+        opt = build_optimizer(model, OptimSection(optimizer=optimizer, decay_vectors=False))
+        names = {id(p): n for n, p in model.named_parameters()}
+        exempt = {
+            names[id(p)] for g in opt.param_groups if g["weight_decay"] == 0 for p in g["params"]
+        }
+        assert {"blocks.0.n1.weight", "blocks.0.qkv.bias", "blocks.0.ffn.b1"} <= exempt
+        assert not exempt & {"embed.weight", "blocks.0.qkv.weight", "blocks.0.ffn.W1"}
+
+
+def test_steps_log_gradient_and_parameter_norms(data: Path, tmp_path: Path) -> None:
+    """Every step row carries positive gradient and parameter norms, the mean below the max."""
+    Trainer(_config(data, tmp_path / "run", 1), CPU).fit()
+    with (tmp_path / "run" / "steps.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert rows
+    for row in rows:
+        assert 0 < float(row["grad_norm"]) <= float(row["grad_norm_max"])
+        assert float(row["param_norm"]) > 0
+
+
 def test_auxiliary_adamw_matches_torch() -> None:
     """MuonAdamW's AdamW groups take the same steps as `torch.optim.AdamW`."""
     torch.manual_seed(0)

@@ -88,6 +88,7 @@ class ModelSection(_Strict):
     embedding: Embedding = Embedding.SUM
     registers: int = Field(0, ge=0)
     init: Init = Init.DEFAULT
+    norm_fp32: bool = False
 
     def build(self) -> ModelConfig:
         """Convert to the model's configuration.
@@ -160,6 +161,8 @@ class OptimSection(_Strict):
     left for a person to judge (`smm restart`); single outlier batches are common and do not count.
     With `optimizer: muon`, the blocks' weight matrices use `muon_lr` and `muon_weight_decay`
     and everything else uses AdamW with `lr` and `weight_decay`; the schedule scales both.
+    `decay_vectors: false` exempts biases and norm gains from weight decay, as Hugging Face's
+    Trainer (used by Kreiman et al.) does.
     """
 
     optimizer: Optimizer = Optimizer.ADAMW
@@ -167,6 +170,7 @@ class OptimSection(_Strict):
     weight_decay: float = 1e-3
     muon_lr: float = 0.01
     muon_weight_decay: float = 1e-4
+    decay_vectors: bool = True
     epochs: int = 100
     warmup_fraction: float = Field(0.1, ge=0, lt=1)
     schedule: Schedule = Schedule.COSINE
