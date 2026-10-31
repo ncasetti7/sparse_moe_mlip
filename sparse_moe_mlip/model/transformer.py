@@ -98,6 +98,8 @@ class ModelConfig:
         shared_ffn: global tokens use the main feed-forward layer, as atoms with atomic number 0
         readout_norm: a final RMSNorm and a pre-readout RMSNorm feed both output heads, in place
             of a norm per head, as in Kreiman et al.'s released code
+        qk_norm: RMSNorm each attention head's queries and keys, which bounds the attention logits
+            as the weights grow
     """
 
     d: int = 512
@@ -121,6 +123,7 @@ class ModelConfig:
     norm_eps: float | None = None
     shared_ffn: bool = False
     readout_norm: bool = False
+    qk_norm: bool = False
 
     @property
     def globals(self) -> int:
@@ -154,11 +157,12 @@ class FullPrecisionRMSNorm(nn.RMSNorm):
             return super().forward(x.float()).to(x.dtype)
 
 
-def _norm(cfg: ModelConfig) -> nn.Module:
+def _norm(cfg: ModelConfig, width: int | None = None) -> nn.Module:
+    width = width or cfg.d
     if cfg.block == BlockStyle.CLASSIC:
-        return nn.LayerNorm(cfg.d)
+        return nn.LayerNorm(width)
     rms = FullPrecisionRMSNorm if cfg.norm_fp32 else nn.RMSNorm
-    return rms(cfg.d, eps=cfg.norm_eps)
+    return rms(width, eps=cfg.norm_eps)
 
 
 class GatedMLP(nn.Module):
@@ -213,6 +217,8 @@ class Block(nn.Module):
         self.n2 = _norm(cfg)
         self.qkv = nn.Linear(cfg.d, 3 * cfg.d, bias=bias)
         self.o = nn.Linear(cfg.d, cfg.d, bias=bias)
+        self.qn = _norm(cfg, cfg.d // cfg.heads) if cfg.qk_norm else None
+        self.kn = _norm(cfg, cfg.d // cfg.heads) if cfg.qk_norm else None
         self.ffn = ExpertFFN(
             cfg.d,
             cfg.ffn_mult * cfg.d,
@@ -253,6 +259,8 @@ class Block(nn.Module):
             .permute(2, 0, 3, 1, 4)
             .unbind(0)
         )
+        if self.qn is not None and self.kn is not None:
+            q, k = self.qn(q), self.kn(k)
         attn = scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         x = x + self.o(attn.transpose(1, 2).reshape(b, n, d))
         h = self.n2(x)
