@@ -342,6 +342,23 @@ def test_readout_norm_feeds_both_heads() -> None:
     assert forces.shape == (1, 4, 3)
 
 
+def test_qk_norm_bounds_attention_logits() -> None:
+    """Per-head query and key norms make attention invariant to scaling the projection."""
+    cfg = replace(KREIMAN_CODE, qk_norm=True)
+    model = AtomTransformer(cfg).eval()
+    block = model.blocks[0]
+    assert isinstance(block, Block)
+    assert isinstance(block.qn, nn.RMSNorm)
+    assert block.qn.normalized_shape == (cfg.d // cfg.heads,)
+    _, before = model(WATER_Z, WATER_POS, WATER_MASK)
+    with torch.no_grad():
+        block.qkv.weight[: 2 * cfg.d] *= 10
+        if block.qkv.bias is not None:
+            block.qkv.bias[: 2 * cfg.d] *= 10
+    _, after = model(WATER_Z, WATER_POS, WATER_MASK)
+    torch.testing.assert_close(after, before, rtol=1e-4, atol=1e-5)
+
+
 def test_registers_join_the_global_tokens() -> None:
     """Registers sit after charge and spin and share their feed-forward layer."""
     model = AtomTransformer(KREIMAN)

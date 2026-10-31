@@ -107,6 +107,7 @@ class ModelSection(_Strict):
     norm_eps: float | None = None
     shared_ffn: bool = False
     readout_norm: bool = False
+    qk_norm: bool = False
 
     def build(self) -> ModelConfig:
         """Convert to the model's configuration.
