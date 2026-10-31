@@ -1,0 +1,42 @@
+# Production, d1024 / 12 layers, 80 epochs on the 4M split as in Kreiman et al.'s 1B_final.
+# Architecture from their released code (see configs/pilot/kreiman1b); optimizer is our Muon
+# (whole fused matrices, Keller scaling, AdamW 2.5e-4 elsewhere), which trained stably in the
+# d768 pilot where their single-learning-rate recipe collapsed in both codebases.
+# This run: dense ceiling, the K8 models' total parameters (1.28B).
+model:
+  d: 1024
+  heads: 8
+  layers: 12
+  ffn_matched: false
+  head_mult: 4
+  bias: true
+  embedding: concat
+  charge_spin: discrete
+  registers: 7
+  init: normal
+  norm_eps: 1.0e-6
+  shared_ffn: true
+  readout_norm: true
+  experts: 1
+  ffn_mult: 32
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  micro_batch_size: 32
+optim:
+  optimizer: muon
+  muon_style: keller
+  lr: 2.5e-4
+  muon_lr: 0.01
+  weight_decay: 1.0e-4
+  muon_weight_decay: 1.0e-4
+  grad_clip: 10
+  warmup_fraction: 0.05
+  min_lr_mult: 0.05
+  target_scaling: std
+  epochs: 80
+run:
+  checkpoint_minutes: 15
+  out_dir: ${SMM_RUNS}/production/d1024_dense_total
