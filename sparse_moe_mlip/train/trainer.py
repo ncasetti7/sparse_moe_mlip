@@ -322,6 +322,13 @@ class Trainer:
         if self.cfg.run.init_from is not None:
             state = torch.load(self.cfg.run.init_from, map_location="cpu", weights_only=True)
             missing, unexpected = self.model.load_state_dict(state["model"], strict=False)
+            if self.cfg.run.init_optimizer:
+                fresh = [
+                    {k: v for k, v in g.items() if k != "params"} for g in self.opt.param_groups
+                ]
+                self.opt.load_state_dict(state["opt"])
+                for group, hyper in zip(self.opt.param_groups, fresh, strict=True):
+                    group.update(hyper)
             if self.ctx.is_main:
                 print(f"initialized from {self.cfg.run.init_from}")
                 print(f"  missing: {missing}\n  unexpected: {unexpected}")

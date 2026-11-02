@@ -167,6 +167,21 @@ def test_resumed_run_drops_log_rows_after_checkpoint(data: Path, tmp_path: Path)
     assert "999" not in steps
 
 
+def test_branch_takes_optimizer_state_but_configured_learning_rates(
+    data: Path, tmp_path: Path
+) -> None:
+    """A branch with `init_optimizer` restores the momenta while its own config sets the rates."""
+    Trainer(_config(data, tmp_path / "a", 1, optimizer="muon"), CPU).fit()
+    cfg = _config(data, tmp_path / "b", 1, optimizer="muon", lr=1e-3, muon_lr=2e-3)
+    run = cfg.run.model_copy(update={"init_from": tmp_path / "a" / LAST, "init_optimizer": True})
+    branch = Trainer(cfg.model_copy(update={"run": run}), CPU)
+    saved = torch.load(tmp_path / "a" / LAST, weights_only=True)["opt"]["state"]
+    state = branch.opt.state_dict()["state"]
+    assert branch.progress.step == 0
+    torch.testing.assert_close(state, saved, rtol=0, atol=0)
+    assert {g["base_lr"] for g in branch.opt.param_groups} == {1e-3, 2e-3}
+
+
 def test_accumulated_step_matches_one_large_batch(data: Path, tmp_path: Path) -> None:
     """Accumulating two micro-batches gives the same step loss and gradients as one batch.
 
