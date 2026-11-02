@@ -47,6 +47,8 @@ SYNC_EVERY = 50
 # The average follows only steps below the warning level, so an excursion cannot raise its bar.
 SPIKE_DECAY = 0.99
 SPIKE_GRACE = 200
+# Consecutive steps with a non-finite gradient that are skipped before restarting.
+SKIP_PATIENCE = 10
 # Molecules sampled to estimate target standard deviations for `target_scaling: std`.
 TARGET_SAMPLE = 20_000
 
@@ -292,6 +294,7 @@ class Trainer:
         self.steps_since_start = 0
         self.steps_above = 0
         self.steps_diverged = 0
+        self.steps_skipped = 0
 
     def _reference(self) -> EnergyReference:
         path = self.cfg.data.reference or self.out / "reference.json"
@@ -387,7 +390,7 @@ class Trainer:
         self.progress.lr_scale = old.lr_scale / 2
         self.progress.restarts = old.restarts + 1
         self.loss_avg, self.steps_since_start = None, 0
-        self.steps_above = self.steps_diverged = 0
+        self.steps_above = self.steps_diverged = self.steps_skipped = 0
         if self.ctx.is_main:
             _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
             _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
@@ -478,11 +481,14 @@ class Trainer:
         rot = random_rotations(batch.z.shape[0], self.ctx.device).transpose(1, 2)
         return replace(batch, pos=batch.pos @ rot, forces=batch.forces @ rot)
 
-    def _train_step(self, micro: Iterator[Batch], atoms: float) -> Tensor:
+    def _train_step(self, micro: Iterator[Batch], atoms: float) -> Tensor | None:
         """Take one optimizer step over `accum` micro-batches.
 
+        A step whose gradient is not finite is skipped, leaving the weights untouched.
+
         Returns:
-            This rank's loss share, summed absolute force error, and force components
+            This rank's loss share, summed absolute force error, and force components, or None
+            for a skipped step
         """
         cfg = self.cfg
         mult = lr_multiplier(
@@ -522,10 +528,16 @@ class Trainer:
             stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
         clip = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else math.inf
         norm = nn.utils.clip_grad_norm_(self.model.parameters(), clip).float()
+        self.progress.step += 1
+        if not torch.isfinite(norm).item():
+            self.steps_skipped += 1
+            if self.ctx.is_main:
+                print(f"skipped step {self.progress.step}: non-finite gradient", flush=True)
+            return None
+        self.steps_skipped = 0
         self.grad_norms[0] += norm
         self.grad_norms[1] = torch.maximum(self.grad_norms[1], norm)
         self.opt.step()
-        self.progress.step += 1
         return stats
 
     def fit(self) -> Progress:
@@ -557,7 +569,10 @@ class Trainer:
             restarted = False
             for atoms in step_atoms[p.step_in_epoch :].tolist():
                 stats = self._train_step(micro, atoms)
-                if self._unstable(stats):
+                if stats is None and self.steps_skipped < SKIP_PATIENCE:
+                    p.step_in_epoch += 1
+                    continue
+                if stats is None or self._unstable(stats):
                     self._restart()
                     restarted = True
                     break

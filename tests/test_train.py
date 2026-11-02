@@ -1,6 +1,7 @@
 """Tests for the training schedule, loss, and loop."""
 
 import csv
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,6 +11,7 @@ from pytest import approx, fixture, mark
 
 from sparse_moe_mlip.data.packed import Batch, PackedDataset, Structure, write_packed
 from sparse_moe_mlip.model import AtomTransformer, ModelConfig
+from sparse_moe_mlip.train import trainer as trainer_module
 from sparse_moe_mlip.train.config import Loss, OptimSection, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
 from sparse_moe_mlip.train.muon import MuonAdamW
@@ -180,6 +182,7 @@ def test_accumulated_step_matches_one_large_batch(data: Path, tmp_path: Path) ->
         index_batches, step_atoms = trainer._epoch_plan(0)
         batches = iter([trainer.train_ds.batch(b, trainer.train_offset) for b in index_batches])
         stats = trainer._train_step(batches, float(step_atoms[0]))
+        assert stats is not None
         grads.append(
             (stats, [p.grad.clone() for p in trainer.model.parameters() if p.grad is not None])
         )
@@ -236,6 +239,7 @@ def test_non_finite_loss_restarts_from_checkpoint_at_half_learning_rate(
 
     def spiking_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
         stats = step(self, micro, atoms)
+        assert stats is not None
         calls.append(self.progress.step)
         return stats * float("nan") if len(calls) == 3 else stats
 
@@ -256,6 +260,7 @@ def test_single_outlier_step_does_not_restart(data: Path, tmp_path: Path, monkey
 
     def outlier_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
         stats = step(self, micro, atoms)
+        assert stats is not None
         calls.append(self.progress.step)
         return stats * 100 if len(calls) == 4 else stats
 
@@ -278,6 +283,7 @@ def test_restart_replays_training_exactly(data: Path, tmp_path: Path, monkeypatc
 
     def spiking_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
         stats = step(self, micro, atoms)
+        assert stats is not None
         calls.append(self.progress.step)
         return stats * float("nan") if len(calls) == 9 else stats
 
@@ -299,6 +305,7 @@ def _scaled_steps(monkeypatch, factor: float, first: int, count: int) -> list[st
 
     def scaled_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
         stats = step(self, micro, atoms)
+        assert stats is not None
         calls.append(self.progress.step)
         return stats * factor if first <= len(calls) < first + count else stats
 
@@ -330,6 +337,23 @@ def test_divergence_restarts(data: Path, tmp_path: Path, monkeypatch) -> None:
     assert notes[-1].startswith("restart")
 
 
+def test_non_finite_gradient_skips_the_step(data: Path, tmp_path: Path, monkeypatch) -> None:
+    """A step with a NaN loss leaves the weights finite and trains on without a restart."""
+    terms, calls = trainer_module.loss_terms, []
+
+    def nan_once(*args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        loss, force_abs = terms(*args, **kwargs)
+        calls.append(1)
+        return (loss * math.nan if len(calls) == 3 else loss), force_abs
+
+    monkeypatch.setattr(trainer_module, "loss_terms", nan_once)
+    trainer = Trainer(_config(data, tmp_path / "run", 2), CPU)
+    progress = trainer.fit()
+    assert progress.done
+    assert progress.restarts == 0
+    assert all(torch.isfinite(p).all() for p in trainer.model.parameters())
+
+
 def test_manual_restart_flag_halves_learning_rate_once(data: Path, tmp_path: Path) -> None:
     """`smm restart` leaves a flag that the next job applies to the last checkpoint and clears."""
     cfg = _config(data, tmp_path / "run", 1)
@@ -347,6 +371,7 @@ def test_logged_loss_averages_steps_in_window(data: Path, tmp_path: Path, monkey
 
     def unit_step(self: Trainer, micro, atoms: float) -> torch.Tensor:
         stats = step(self, micro, atoms)
+        assert stats is not None
         return torch.stack([torch.ones_like(stats[0]), stats[1], stats[2]])
 
     monkeypatch.setattr(Trainer, "_train_step", unit_step)
