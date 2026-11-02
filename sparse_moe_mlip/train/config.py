@@ -212,7 +212,9 @@ class RunSection(_Strict):
     """Output, precision, logging, checkpointing, and time limits.
 
     `log_every` optimizer steps, the training loss and force error averaged over those steps
-    are appended to `steps.csv`.
+    are appended to `steps.csv`. A new run can start from `init_from`'s weights; with
+    `init_optimizer` it also takes that checkpoint's optimizer state (momenta, not learning
+    rates), so a branch such as a cooldown continues the same optimization.
     """
 
     out_dir: Path
@@ -223,6 +225,7 @@ class RunSection(_Strict):
     checkpoint_minutes: float = 30
     max_hours: float | None = None
     init_from: Path | None = None
+    init_optimizer: bool = False
 
 
 class RunConfig(_Strict):

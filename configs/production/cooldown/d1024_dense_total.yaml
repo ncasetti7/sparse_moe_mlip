@@ -1,0 +1,50 @@
+# Cooldown branch of the v2 dense ceiling (configs/production/v2/d1024_dense_total.yaml) from
+# its epoch-21 checkpoint (cosine at 0.868 of peak): same model and optimizer state,
+# learning rates decayed linearly from where the main run stands to zero over 5 epochs. A short
+# cooldown from a mid-run checkpoint approximates the loss the full schedule reaches (Hägele et
+# al. 2024), so this estimates the ceiling's end point without waiting for 80 epochs.
+model:
+  d: 1024
+  heads: 8
+  layers: 12
+  ffn_matched: false
+  head_mult: 4
+  bias: true
+  embedding: concat
+  charge_spin: discrete
+  registers: 7
+  init: normal
+  norm_eps: 1.0e-6
+  shared_ffn: true
+  readout_norm: true
+  qk_norm: true
+  experts: 1
+  ffn_mult: 32
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  micro_batch_size: 32
+optim:
+  optimizer: muon
+  muon_style: keller
+  lr: 2.17e-4
+  muon_lr: 8.68e-3
+  weight_decay: 0.1
+  muon_weight_decay: 0.1
+  decay_vectors: false
+  grad_clip: 10
+  warmup_fraction: 0
+  schedule: wsd
+  decay_fraction: 1.0
+  min_lr_mult: 0
+  target_scaling: std
+  epochs: 5
+  diverge_factor: 2.0
+  diverge_patience: 100
+run:
+  checkpoint_minutes: 15
+  out_dir: ${SMM_RUNS}/production/cooldown/d1024_dense_total
+  init_from: ${SMM_RUNS}/production/cooldown/d1024_dense_total_epoch21.pt
+  init_optimizer: true
