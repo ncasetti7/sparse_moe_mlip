@@ -173,9 +173,10 @@ class OptimSection(_Strict):
     Defaults follow the graph-free transformer's recipe (Kreiman et al., arXiv 2510.02259),
     except the force loss, which is the per-atom error-vector length used by eSEN and UMA.
     As in that recipe, an instability restarts training from the last checkpoint at half the
-    learning rate, at most `max_restarts` times. Only a non-finite loss or a divergence,
-    `diverge_patience` consecutive steps above `diverge_factor` times the running average
-    (`diverge_factor: None` disables this), restarts automatically. A smaller excursion,
+    learning rate, at most `max_restarts` times. A step with a non-finite gradient is skipped;
+    only a run of such steps or a divergence, `diverge_patience` consecutive steps above
+    `diverge_factor` times the running average (`diverge_factor: None` disables this),
+    restarts automatically. A smaller excursion,
     `warn_patience` steps above `warn_factor` times the average, is reported by log and email and
     left for a person to judge (`smm restart`); single outlier batches are common and do not count.
     With `optimizer: muon`, the blocks' weight matrices use `muon_lr` and `muon_weight_decay`
