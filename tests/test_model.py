@@ -290,8 +290,12 @@ def test_concat_embedding_splits_width_in_thirds() -> None:
 
 
 def test_normal_init_matches_huggingface() -> None:
-    """Weights start normal with standard deviation 0.02, biases at zero, padding row zero."""
-    model = AtomTransformer(replace(KREIMAN, d=64, heads=4))
+    """Weights and tokens start normal with standard deviation 0.02, biases and padding at zero."""
+    model = AtomTransformer(replace(KREIMAN, d=192, heads=4))
+    assert abs(model.atom_token.std().item() - 0.02) < 0.004
+    assert abs(model.register_tokens.std().item() - 0.02) < 0.004
+    tokens = AtomTransformer(replace(KREIMAN, d=192, heads=4, charge_spin=ChargeSpin.TOKENS))
+    assert abs(tokens.charge_token.std().item() - 0.02) < 0.004
     block = model.blocks[0]
     assert isinstance(block, Block)
     assert block.qkv.bias is not None
