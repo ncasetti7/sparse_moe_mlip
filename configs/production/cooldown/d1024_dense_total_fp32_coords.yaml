@@ -1,0 +1,49 @@
+# The ceiling cooldown (d1024_dense_total.yaml) rerun with the coordinate map in fp32: same
+# epoch-21 checkpoint, optimizer state, and schedule. The bf16 run ended at 87.7 meV/Å; its
+# endpoint scores 61.4 with an fp32 map and no retraining, so this shows what training with
+# full-precision coordinates adds.
+model:
+  d: 1024
+  heads: 8
+  layers: 12
+  ffn_matched: false
+  head_mult: 4
+  bias: true
+  embedding: concat
+  charge_spin: discrete
+  registers: 7
+  init: normal
+  norm_eps: 1.0e-6
+  shared_ffn: true
+  readout_norm: true
+  qk_norm: true
+  experts: 1
+  ffn_mult: 32
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  micro_batch_size: 16
+optim:
+  optimizer: muon
+  muon_style: keller
+  lr: 2.17e-4
+  muon_lr: 8.68e-3
+  weight_decay: 0.1
+  muon_weight_decay: 0.1
+  decay_vectors: false
+  grad_clip: 10
+  warmup_fraction: 0
+  schedule: wsd
+  decay_fraction: 1.0
+  min_lr_mult: 0
+  target_scaling: std
+  epochs: 5
+  diverge_factor: 2.0
+  diverge_patience: 100
+run:
+  checkpoint_minutes: 15
+  out_dir: ${SMM_RUNS}/production/cooldown/d1024_dense_total_fp32_coords
+  init_from: ${SMM_RUNS}/production/cooldown/d1024_dense_total_epoch21.pt
+  init_optimizer: true
