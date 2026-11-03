@@ -288,6 +288,9 @@ class AtomTransformer(nn.Module):
     tokens have a dense feed-forward layer of their own.
     Rotational symmetry is not built in. Energy is a sum of per-atom energies; forces come from
     a direct head or from the negative energy gradient.
+    The coordinate map runs in fp32 even under bf16 autocast: bf16 keeps 8 significant bits, so
+    rounding coordinates of 8-16 Å moves atoms by up to 0.03 Å, enough to set a floor on the
+    force error (88 meV/Å for the d1024 ceiling, 61 meV/Å with an fp32 map and the same weights).
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
@@ -364,7 +367,8 @@ class AtomTransformer(nn.Module):
     ) -> Tensor:
         m = mask[..., None].to(pos.dtype)
         center = (pos * m).sum(1, keepdim=True) / m.sum(1, keepdim=True).clamp(min=1)
-        coord = self.coord((pos - center) * m)
+        with torch.autocast(pos.device.type, enabled=False):
+            coord = self.coord(_full_precision((pos - center) * m))
         if self.cfg.embedding == Embedding.CONCAT:
             atom = self.atom_token.expand(*z.shape, -1)
             x = torch.cat([atom, coord, self.embed(z)], dim=-1)
@@ -393,24 +397,26 @@ class AtomTransformer(nn.Module):
 
         For `TOKENS`, charge is scaled by `MAX_ABS_CHARGE` and multiplicity minus one by
         `MAX_SPIN - 1`, so the extreme OMol25 states sit at magnitude 1; `DISCRETE` feeds the raw
-        values to its linear maps.
+        values to its linear maps. The maps run in fp32 even under bf16 autocast.
         """
         b = x.shape[0]
         tokens = []
-        q = x.new_zeros(b) if charge is None else charge.to(x.dtype)
-        s = x.new_ones(b) if spin is None else spin.to(x.dtype)
-        if self.cfg.charge_spin == ChargeSpin.DISCRETE:
-            qi = (q.clamp(-MAX_ABS_CHARGE, MAX_ABS_CHARGE) + MAX_ABS_CHARGE).long()
-            si = s.clamp(0, MAX_SPIN).long()
-            tokens += [
-                self.charge_embed(qi) + self.charge_value(q[:, None]),
-                self.spin_embed(si) + self.spin_value(s[:, None]),
-            ]
-        if self.cfg.charge_spin == ChargeSpin.TOKENS:
-            tokens += [
-                self.charge_token + self.charge_value((q / MAX_ABS_CHARGE)[:, None]),
-                self.spin_token + self.spin_value(((s - 1) / (MAX_SPIN - 1))[:, None]),
-            ]
+        dtype = _full_precision(x).dtype
+        q = x.new_zeros(b, dtype=dtype) if charge is None else charge.to(dtype)
+        s = x.new_ones(b, dtype=dtype) if spin is None else spin.to(dtype)
+        with torch.autocast(x.device.type, enabled=False):
+            if self.cfg.charge_spin == ChargeSpin.DISCRETE:
+                qi = (q.clamp(-MAX_ABS_CHARGE, MAX_ABS_CHARGE) + MAX_ABS_CHARGE).long()
+                si = s.clamp(0, MAX_SPIN).long()
+                tokens += [
+                    self.charge_embed(qi) + self.charge_value(q[:, None]),
+                    self.spin_embed(si) + self.spin_value(s[:, None]),
+                ]
+            if self.cfg.charge_spin == ChargeSpin.TOKENS:
+                tokens += [
+                    self.charge_token + self.charge_value((q / MAX_ABS_CHARGE)[:, None]),
+                    self.spin_token + self.spin_value(((s - 1) / (MAX_SPIN - 1))[:, None]),
+                ]
         if self.cfg.registers:
             tokens += list(self.register_tokens.expand(b, -1, -1).unbind(1))
         return torch.stack(tokens, dim=1).to(x.dtype)

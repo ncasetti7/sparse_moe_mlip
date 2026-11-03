@@ -214,6 +214,22 @@ def test_bf16_autocast_keeps_energy_and_forces_in_fp32(cfg: ModelConfig) -> None
     assert energy.dtype == forces.dtype == torch.float32
 
 
+@mark.parametrize("cfg", VARIANTS)
+def test_bf16_autocast_keeps_coordinates_in_fp32(cfg: ModelConfig) -> None:
+    """A 4 mÅ move 12 Å from the center, a sixteenth of bf16's spacing there, still registers."""
+    model = AtomTransformer(cfg).eval()
+    coords: list[torch.Tensor] = []
+    model.coord.register_forward_hook(lambda _m, _i, out: coords.append(out))
+    pos = torch.tensor([[[-12.0, 0, 0], [12.0, 0, 0], [0, 1.0, 0], [0, 0, 0]]])
+    moved = pos.clone()
+    moved[0, 1, 0] += 0.004
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        model(WATER_Z, pos, WATER_MASK, torch.tensor([1]), torch.tensor([2]))
+        model(WATER_Z, moved, WATER_MASK, torch.tensor([1]), torch.tensor([2]))
+    assert coords[0].dtype == torch.float32
+    assert not torch.equal(coords[0][0, 1], coords[1][0, 1])
+
+
 @mark.parametrize("charge_spin", [ChargeSpin.EMBED, ChargeSpin.TOKENS])
 def test_feed_forward_skips_padding_atoms(charge_spin: ChargeSpin) -> None:
     """Routed experts see only real atoms: neither padding nor the charge and spin tokens."""
