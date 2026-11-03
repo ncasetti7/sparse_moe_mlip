@@ -46,9 +46,10 @@ class Embedding(StrEnum):
 class Init(StrEnum):
     """Weight initialization.
 
-    `DEFAULT` keeps PyTorch's per-layer defaults. `NORMAL` draws weights from a normal
-    distribution with standard deviation 0.02 and zeroes biases, the Hugging Face LLaMA
-    initialization Kreiman et al. use.
+    `DEFAULT` keeps PyTorch's per-layer defaults. `NORMAL` draws weights and learned tokens from a
+    normal distribution with standard deviation 0.02 and zeroes biases, the Hugging Face LLaMA
+    initialization Kreiman et al. use. A unit-scale atom token would otherwise make up most of
+    every atom's input and dwarf the element embedding.
     """
 
     DEFAULT = "default"
@@ -361,6 +362,9 @@ class AtomTransformer(nn.Module):
             if isinstance(module, ExpertFFN):
                 nn.init.normal_(module.W1, std=0.02)
                 nn.init.normal_(module.W2, std=0.02)
+        for name in ("atom_token", "charge_token", "spin_token", "register_tokens"):
+            if hasattr(self, name):
+                nn.init.normal_(getattr(self, name), std=0.02)
 
     def _features(
         self, z: Tensor, pos: Tensor, mask: Tensor, charge: Tensor | None, spin: Tensor | None
