@@ -116,3 +116,31 @@ def test_stratified_subset_keeps_source_shares(tmp_path: Path) -> None:
         6,
         2,
     ]
+
+
+def test_optimizer_steps_mix_size_groups_across_ranks() -> None:
+    """Each optimizer step spans the size range and gives every rank a similar number of atoms."""
+    sizes = RNG.integers(5, 300, size=40_000)
+    world, accum, batch = 8, 4, 16
+    ranks = [
+        np.stack(
+            list(
+                epoch_batches(40_000, batch, epoch=0, rank=r, world=world, sizes=sizes, accum=accum)
+            )
+        )
+        for r in range(world)
+    ]
+    steps = np.stack(ranks, 1).reshape(-1, accum, world, batch).transpose(0, 2, 1, 3)
+    means = sizes[steps].mean(-1)
+    assert means.reshape(len(steps), -1).std(1).mean() > 0.8 * means.std()
+    rank_atoms = sizes[steps].sum((-1, -2))
+    assert (rank_atoms.max(1) / rank_atoms.min(1)).mean() < 1.15
+    assert len(np.unique(steps)) == steps.size
+
+
+def test_one_gpu_batches_ignore_accumulation() -> None:
+    """On one GPU, accumulation does not change which molecules share a batch or their order."""
+    sizes = RNG.integers(5, 300, size=4096)
+    plain = list(epoch_batches(4096, 64, epoch=2, sizes=sizes))
+    accumulated = list(epoch_batches(4096, 64, epoch=2, sizes=sizes, accum=4))
+    assert_array_equal(np.stack(plain), np.stack(accumulated))

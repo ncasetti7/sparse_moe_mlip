@@ -277,14 +277,19 @@ def epoch_batches(
     world: int = 1,
     sizes: np.ndarray | None = None,
     bucket: int = 32,
+    accum: int = 1,
 ) -> Iterator[np.ndarray]:
     """Yield shuffled molecule-index batches for one epoch, split across ranks.
 
     Every rank draws the same permutation and takes an equal number of whole batches, so
     distributed ranks never wait on each other at the end of an epoch. With `sizes`, molecules
-    are sorted by size within chunks of `bucket` steps and the steps are shuffled, so each batch
-    holds molecules of similar size and little compute is spent on padding; a step's molecules
-    are split across ranks, so ranks also get similar-sized work.
+    are sorted by size within chunks of `bucket` micro-steps (one batch per rank each), so each
+    batch holds molecules of similar size and little compute is spent on padding. The batches
+    are then shuffled and each optimizer step (`accum` consecutive batches on every rank) takes
+    `accum * world` of them at random, so a step mixes as many size groups as it has batches.
+    Within a step the batches are dealt to ranks in serpentine order of their atom counts, which
+    evens out each rank's work before the step's single gradient sync; a rank keeps its batches
+    in their shuffled order.
 
     Args:
         n: number of molecules
@@ -294,7 +299,8 @@ def epoch_batches(
         rank: this process's rank
         world: number of processes
         sizes: atoms per molecule, enabling size bucketing
-        bucket: steps per size-sorted chunk
+        bucket: micro-steps per size-sorted chunk
+        accum: batches each rank accumulates per optimizer step
 
     Yields:
         Molecule indices for one batch
@@ -309,15 +315,24 @@ def epoch_batches(
     rng = np.random.default_rng((seed, epoch))
     perm = rng.permutation(n)
     per_step = batch_size * world
-    steps = perm[: (n // per_step) * per_step].reshape(-1, per_step)
-    if sizes is not None:
-        chunks = [
-            chunk[np.argsort(sizes[chunk], kind="stable")]
-            for chunk in np.array_split(steps.reshape(-1), max(1, len(steps) // bucket))
-        ]
-        steps = np.concatenate(chunks).reshape(-1, per_step)
-        steps = steps[rng.permutation(len(steps))]
-    yield from steps.reshape(-1, world, batch_size)[:, rank]
+    kept = perm[: (n // per_step) * per_step]
+    if sizes is None:
+        yield from kept.reshape(-1, world, batch_size)[:, rank]
+        return
+    chunks = [
+        chunk[np.argsort(sizes[chunk], kind="stable")]
+        for chunk in np.array_split(kept, max(1, len(kept) // (per_step * bucket)))
+    ]
+    batches = np.concatenate(chunks).reshape(-1, batch_size)
+    batches = batches[rng.permutation(len(batches))]
+    steps = len(batches) // (accum * world)
+    batches = batches[: steps * accum * world].reshape(steps, accum * world, batch_size)
+    lanes = np.arange(accum * world) % (2 * world)
+    owner = np.where(lanes < world, lanes, 2 * world - 1 - lanes)
+    for step in batches:
+        heaviest_first = np.argsort(-sizes[step].sum(1), kind="stable")
+        mine = np.sort(heaviest_first[owner == rank])
+        yield from step[mine]
 
 
 def stratified_subset(ds: PackedDataset, n: int, seed: int = 0) -> np.ndarray:
