@@ -19,7 +19,9 @@ def expert_ffn(
 
     Tokens are sorted by expert and each expert runs one matrix multiply on its contiguous rows.
     This matched or beat PyTorch's grouped matrix multiply on H100 (training and inference) and
-    is the only fast option on ROCm.
+    is the only fast option on ROCm. Weights and tokens are split once and the outputs joined
+    once, so the backward pass assembles each full gradient a single time; indexing one expert or
+    one row range at a time would build a full-size zero gradient per expert.
 
     Args:
         x: token activations, shape (tokens, d)
@@ -45,24 +47,22 @@ def expert_ffn(
         0.731
     """
     order = assign.argsort()
-    counts = torch.bincount(assign, minlength=w1.shape[0])
-    xs = x[order]
-    ys = xs.new_empty(x.shape[0], w2.shape[2])
-    start = 0
-    for k, n in enumerate(counts.tolist()):
-        if n:
-            rows = slice(start, start + n)
-            h = xs[rows] @ w1[k]
-            if b1 is not None:
-                h = h + b1[k]
-            if gated:
-                gate, value = h.chunk(2, dim=-1)
-                h = silu(gate) * value
-            else:
-                h = silu(h)
-            y = h @ w2[k]
-            ys[rows] = y if b2 is None else y + b2[k]
-        start += n
-    out = torch.empty_like(ys)
-    out[order] = ys
-    return out
+    counts = torch.bincount(assign, minlength=w1.shape[0]).tolist()
+    w1s, w2s = w1.unbind(0), w2.unbind(0)
+    b1s = b1.unbind(0) if b1 is not None else None
+    b2s = b2.unbind(0) if b2 is not None else None
+    outs = []
+    for k, xk in enumerate(x[order].split(counts)):
+        if not counts[k]:
+            continue
+        h = xk @ w1s[k]
+        if b1s is not None:
+            h = h + b1s[k]
+        if gated:
+            gate, value = h.chunk(2, dim=-1)
+            h = silu(gate) * value
+        else:
+            h = silu(h)
+        y = h @ w2s[k]
+        outs.append(y if b2s is None else y + b2s[k])
+    return torch.cat(outs)[order.argsort()]
