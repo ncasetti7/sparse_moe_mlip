@@ -63,6 +63,23 @@ def test_loop_dispatch_matches_per_token_experts() -> None:
     assert_allclose(out.detach(), _per_token_reference(x, assign, layer).detach(), rtol=1e-5)
 
 
+def test_loop_dispatch_gradients_match_per_token_experts() -> None:
+    """Weight and input gradients match the per-token reference, including an unused expert."""
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4)
+    assert layer.b1 is not None
+    assert layer.b2 is not None
+    x = torch.randn(9, 8, requires_grad=True)
+    assign = torch.tensor([3, 0, 0, 3, 3, 1, 1, 3, 0])
+    inputs = (x, layer.W1, layer.W2, layer.b1, layer.b2)
+    out = expert_ffn(x, assign, w1=layer.W1, b1=layer.b1, w2=layer.W2, b2=layer.b2)
+    got = torch.autograd.grad(out.sum(), inputs)
+    want = torch.autograd.grad(_per_token_reference(x, assign, layer).sum(), inputs)
+    for g, w in zip(got, want, strict=True):
+        assert_allclose(g, w, rtol=1e-5, atol=1e-6)
+    assert got[1][2].abs().sum() == 0
+
+
 def test_gated_dispatch_matches_per_token_swiglu() -> None:
     """Gated dispatch applies each token's SwiGLU expert: SiLU of the gate half times the value."""
     torch.manual_seed(0)
