@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -511,29 +512,36 @@ class Trainer:
             g["lr"] = g.get("base_lr", cfg.optim.lr) * mult * self.progress.lr_scale
         self.opt.zero_grad(set_to_none=True)
         stats = torch.zeros(3, dtype=torch.float64, device=self.ctx.device)
-        for i in range(self.accum):
-            batch = next(micro).to(self.ctx.device)
-            if cfg.data.rotate:
-                batch = self._rotate(batch)
-            defer_sync = i < self.accum - 1 and isinstance(self.net, DistributedDataParallel)
-            with self.net.no_sync() if defer_sync else nullcontext():
-                with torch.autocast(self.ctx.device.type, dtype=torch.bfloat16, enabled=self.bf16):
-                    energy, forces = self.net(
-                        batch.z, batch.pos, batch.mask, batch.charge, batch.spin
-                    )
-                loss, force_abs = loss_terms(
-                    batch,
-                    energy,
-                    forces,
-                    loss=cfg.optim.loss,
-                    energy_weight=cfg.optim.energy_weight,
-                    atoms=atoms,
-                    molecules=cfg.data.global_batch_size,
-                    force_scale=self.force_scale,
-                    energy_scale=self.energy_scale,
-                )
-                (loss * self.ctx.world).backward()
-            stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
+        autocast = partial(torch.autocast, self.ctx.device.type, dtype=torch.bfloat16)
+        # The outer context keeps autocast's bf16 weight copies for the whole step, so each weight
+        # is cast once instead of once per micro-batch; everything but the forward pass (rotation,
+        # loss, backward) runs with autocast off, as it would outside the context.
+        with autocast(enabled=self.bf16):
+            for i in range(self.accum):
+                batch = next(micro).to(self.ctx.device)
+                if cfg.data.rotate:
+                    with autocast(enabled=False):
+                        batch = self._rotate(batch)
+                defer_sync = i < self.accum - 1 and isinstance(self.net, DistributedDataParallel)
+                with self.net.no_sync() if defer_sync else nullcontext():
+                    with autocast(enabled=self.bf16):
+                        energy, forces = self.net(
+                            batch.z, batch.pos, batch.mask, batch.charge, batch.spin
+                        )
+                    with autocast(enabled=False):
+                        loss, force_abs = loss_terms(
+                            batch,
+                            energy,
+                            forces,
+                            loss=cfg.optim.loss,
+                            energy_weight=cfg.optim.energy_weight,
+                            atoms=atoms,
+                            molecules=cfg.data.global_batch_size,
+                            force_scale=self.force_scale,
+                            energy_scale=self.energy_scale,
+                        )
+                        (loss * self.ctx.world).backward()
+                stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
         clip = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else math.inf
         norm = nn.utils.clip_grad_norm_(self.model.parameters(), clip).float()
         self.progress.step += 1
