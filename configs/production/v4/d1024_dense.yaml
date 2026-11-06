@@ -1,0 +1,46 @@
+# Production v4, d1024 / 12 layers, 80 epochs on the 4M split, one uninterrupted cosine schedule.
+# Architecture and optimizer as v2/v3 (qk-norm, Muon with Keller scaling, AdamW elsewhere, weight
+# decay 0.1, 2.5% warmup, non-finite gradients skip the step). Needs the step-level size mixing of
+# PR #21 for multi-GPU runs: each optimizer step then holds global_batch / micro_batch size groups
+# (32 at micro 64, the makeup of the validated one-GPU baseline).
+# This run: dense floor, the K8 models' active parameters (218M).
+model:
+  d: 1024
+  heads: 8
+  layers: 12
+  ffn_matched: false
+  head_mult: 4
+  bias: true
+  embedding: concat
+  charge_spin: discrete
+  registers: 7
+  init: normal
+  norm_eps: 1.0e-6
+  shared_ffn: true
+  readout_norm: true
+  qk_norm: true
+  experts: 1
+data:
+  train: ${SMM_DATA}/omol4m/train
+  val:
+    val: ${SMM_DATA}/omol_val/val_20k
+  reference: ${SMM_DATA}/omol4m/reference.json
+  micro_batch_size: 64
+optim:
+  optimizer: muon
+  muon_style: keller
+  lr: 2.5e-4
+  muon_lr: 0.01
+  weight_decay: 0.1
+  muon_weight_decay: 0.1
+  decay_vectors: false
+  grad_clip: 10
+  warmup_fraction: 0.025
+  min_lr_mult: 0.05
+  target_scaling: std
+  epochs: 80
+  diverge_factor: 2.0
+  diverge_patience: 100
+run:
+  checkpoint_minutes: 15
+  out_dir: ${SMM_RUNS}/production/v4/d1024_dense
