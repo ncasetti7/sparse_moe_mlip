@@ -421,6 +421,7 @@ class Trainer:
                 world=self.ctx.world,
                 sizes=None if data.bucket is None else self.train_natoms,
                 bucket=data.bucket or 1,
+                accum=self.accum,
             )
         )[: self.steps_per_epoch * self.accum]
         local = torch.tensor([float(self.train_natoms[b].sum()) for b in index_batches])

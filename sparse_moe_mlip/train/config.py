@@ -124,7 +124,8 @@ class DataSection(_Strict):
     `val` names one or more validation sets; the first selects the best checkpoint. Each
     optimizer step averages `global_batch_size` molecules, accumulated over micro-batches of
     `micro_batch_size` molecules per GPU. `bucket` is the number of micro-batches whose
-    molecules are sorted by size together to reduce padding (`None` disables bucketing).
+    molecules are sorted by size together to reduce padding (`None` disables bucketing); each
+    optimizer step then draws its micro-batches from random size groups.
     """
 
     train: Path
