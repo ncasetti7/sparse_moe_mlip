@@ -13,6 +13,7 @@ from sparse_moe_mlip.model import (
     ChargeSpin,
     ElementGroups,
     Embedding,
+    Gate,
     Init,
     ModelConfig,
     Routing,
@@ -93,6 +94,7 @@ class ModelSection(_Strict):
     ffn_mult: int = 4
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
+    gate: Gate = Gate.SIGMOID
     num_elements: int = 100
     charge_spin: ChargeSpin = ChargeSpin.TOKENS
     block: BlockStyle = BlockStyle.LLAMA

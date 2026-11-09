@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset
@@ -195,12 +196,24 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
     """
     kreiman = o.muon_style == MuonStyle.KREIMAN
     gated = {f"{n}.W1" for n, m in model.named_modules() if isinstance(m, ExpertFFN) and m.gated}
+    # DeepSeek-style routers train their gate with AdamW; Muon's orthogonalized updates move every
+    # expert's score at the same rate whatever its signal.
+    router = {
+        f"{n}.gate.weight"
+        for n, m in model.named_modules()
+        if isinstance(m, ExpertFFN) and m.balances_per_step
+    }
     muon_groups: dict[tuple[bool, int], list[Tensor]] = {}
     rest, exempt = [], []
     for name, p in model.named_parameters():
         if not o.decay_vectors and _is_vector(name, p):
             exempt.append(p)
-        elif o.optimizer == Optimizer.ADAMW or not name.startswith("blocks.") or p.ndim < 2:
+        elif (
+            o.optimizer == Optimizer.ADAMW
+            or not name.startswith("blocks.")
+            or p.ndim < 2
+            or name in router
+        ):
             rest.append(p)
         else:
             split = 1
@@ -542,6 +555,7 @@ class Trainer:
                         )
                         (loss * self.ctx.world).backward()
                 stats += torch.stack([loss.detach(), force_abs, 3 * batch.mask.sum()]).double()
+        self._balance_experts()
         clip = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else math.inf
         norm = nn.utils.clip_grad_norm_(self.model.parameters(), clip).float()
         self.progress.step += 1
@@ -555,6 +569,19 @@ class Trainer:
         self.grad_norms[1] = torch.maximum(self.grad_norms[1], norm)
         self.opt.step()
         return stats
+
+    def _balance_experts(self) -> None:
+        """Apply one loss-free bias update per optimizer step from loads summed over all GPUs."""
+        layers = [
+            m for m in self.model.modules() if isinstance(m, ExpertFFN) and m.balances_per_step
+        ]
+        if not layers:
+            return
+        loads = torch.stack([m.pending_load() for m in layers]).to(self.ctx.device)
+        if self.ctx.world > 1:
+            dist.all_reduce(loads)
+        for m, load in zip(layers, loads, strict=True):
+            m.update_bias(load)
 
     def fit(self) -> Progress:
         """Train until the configured epochs or the walltime limit, whichever comes first.
