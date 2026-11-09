@@ -9,7 +9,7 @@ from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention, silu
 
-from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Routing
+from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Gate, Routing
 
 MAX_ABS_CHARGE = 10
 # OMol25 spin multiplicities reach 11 (ten unpaired electrons).
@@ -84,6 +84,7 @@ class ModelConfig:
         ffn_mult: expert hidden width as a multiple of `d`
         routing: expert assignment scheme
         element_groups: element-to-expert table for element routing
+        gate: loss-free router construction (see `Gate`)
         num_elements: size of the atomic-number vocabulary
         charge_spin: how molecular charge and spin multiplicity enter the model
         block: transformer block and output-head design
@@ -110,6 +111,7 @@ class ModelConfig:
     ffn_mult: int = 4
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
+    gate: Gate = Gate.SIGMOID
     num_elements: int = 100
     charge_spin: ChargeSpin = ChargeSpin.TOKENS
     block: BlockStyle = BlockStyle.LLAMA
@@ -228,6 +230,7 @@ class Block(nn.Module):
             element_groups=cfg.element_groups,
             num_elements=cfg.num_elements,
             gated=llama,
+            gate=cfg.gate,
             matched=cfg.ffn_matched,
             bias=bias,
         )

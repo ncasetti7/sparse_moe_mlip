@@ -17,7 +17,7 @@ from sparse_moe_mlip.model import (
     Routing,
 )
 from sparse_moe_mlip.model.dispatch import expert_ffn
-from sparse_moe_mlip.model.moe import ExpertFFN
+from sparse_moe_mlip.model.moe import ExpertFFN, Gate
 from sparse_moe_mlip.model.transformer import Block, FullPrecisionRMSNorm, GatedMLP
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
@@ -123,16 +123,68 @@ def test_element_routing_sends_each_element_to_one_expert() -> None:
     assert prob is None
 
 
-def test_loss_free_bias_lowers_overloaded_expert() -> None:
-    """Training-mode routing lowers the bias of an expert that receives too many tokens."""
+def test_softmax_router_bias_lowers_overloaded_expert() -> None:
+    """The original softmax router lowers the bias of an overloaded expert every forward pass."""
     torch.manual_seed(0)
-    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE, gate=Gate.SOFTMAX)
     with torch.no_grad():
         layer.gate.bias.copy_(torch.tensor([5.0, 0, 0, 0]))
     layer.train()
     for _ in range(20):
         layer.assign(torch.randn(64, 8), torch.ones(64, dtype=torch.long))
     assert layer.ebias[0] < layer.ebias[1:].min()
+
+
+def test_sigmoid_router_weights_by_chosen_affinity() -> None:
+    """The DeepSeek-style router picks the top biased affinity and weights by the unbiased one."""
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE).eval()
+    with torch.no_grad():
+        layer.ebias.copy_(torch.tensor([0.0, 0.0, 0.0, 10.0]))
+    x = torch.randn(32, 8)
+    chosen, weight = layer.assign(x, torch.ones(32, dtype=torch.long))
+    affinity = torch.sigmoid(layer.gate(x))
+    assert (chosen == 3).all()
+    assert weight is not None
+    assert_allclose(weight.squeeze(1).detach(), affinity[:, 3].detach(), rtol=1e-6)
+    assert ((weight > 0) & (weight < 1)).all()
+
+
+def test_sigmoid_router_counts_until_the_step_update() -> None:
+    """Loads accumulate over training micro-batches; one update moves the bias, then resets."""
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    with torch.no_grad():
+        layer.gate.bias.copy_(torch.tensor([5.0, 0, 0, 0]))
+    z = torch.ones(64, dtype=torch.long)
+    layer.eval()
+    layer.assign(torch.randn(64, 8), z)
+    assert layer.pending_load().sum() == 0
+    layer.train()
+    for _ in range(3):
+        layer.assign(torch.randn(64, 8), z)
+    assert layer.pending_load().sum() == 3 * 64
+    assert (layer.ebias == 0).all()
+    layer.update_bias()
+    assert layer.ebias[0] == -layer.bias_rate
+    assert (layer.ebias[1:] == layer.bias_rate).all()
+    assert layer.pending_load().sum() == 0
+
+
+def test_sigmoid_router_leaves_balanced_bias_alone() -> None:
+    """Equal loads leave the balancing bias unchanged (sign of zero)."""
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    layer.update_bias(torch.tensor([10.0, 10.0, 10.0, 10.0]))
+    assert (layer.ebias == 0).all()
+
+
+def test_sigmoid_router_gate_receives_gradient() -> None:
+    """Under top-1 routing the gate still gets a gradient through the chosen affinity."""
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    layer(torch.randn(16, 8), torch.ones(16, dtype=torch.long)).sum().backward()
+    assert layer.gate.weight.grad is not None
+    assert layer.gate.weight.grad.abs().sum() > 0
 
 
 @mark.parametrize("routing", [Routing.ELEMENT, Routing.LOSS_FREE])

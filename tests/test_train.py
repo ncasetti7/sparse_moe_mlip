@@ -11,6 +11,7 @@ from pytest import approx, fixture, mark
 
 from sparse_moe_mlip.data.packed import Batch, PackedDataset, Structure, write_packed
 from sparse_moe_mlip.model import AtomTransformer, ModelConfig
+from sparse_moe_mlip.model.moe import ExpertFFN, Gate, Routing
 from sparse_moe_mlip.train import trainer as trainer_module
 from sparse_moe_mlip.train.config import Loss, OptimSection, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
@@ -412,6 +413,19 @@ def test_muon_takes_block_matrices_and_adamw_the_rest() -> None:
     assert opt.param_groups[0]["base_lr"] == OptimSection().lr
 
 
+def test_sigmoid_router_gate_trains_with_adamw() -> None:
+    """The DeepSeek-style gate goes to AdamW; the original softmax gate stays on Muon."""
+    for gate, on_muon in ((Gate.SIGMOID, False), (Gate.SOFTMAX, True)):
+        model = AtomTransformer(
+            ModelConfig(d=16, heads=2, layers=1, experts=2, routing=Routing.LOSS_FREE, gate=gate)
+        )
+        opt = build_optimizer(model, OptimSection(optimizer="muon"))
+        names = {id(p): n for n, p in model.named_parameters()}
+        muon = {names[id(p)] for g in opt.param_groups if g.get("muon") for p in g["params"]}
+        assert ("blocks.0.ffn.gate.weight" in muon) is on_muon
+        assert "blocks.0.ffn.W1" in muon
+
+
 def test_vector_decay_exemption_matches_huggingface() -> None:
     """With `decay_vectors: false`, biases and norm gains skip decay; weight matrices keep it."""
     model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2, bias=True))
@@ -567,6 +581,36 @@ def _muon_worker(rank: int, init: str, out: str) -> None:
     opt.step()
     torch.save(params, f"{out}.{rank}")
     torch.distributed.destroy_process_group()
+
+
+def _balance_worker(rank: int, init: str, out: str) -> None:
+    torch.distributed.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
+    torch.manual_seed(0)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    with torch.no_grad():
+        layer.gate.bias.copy_(
+            torch.tensor([5.0, 0, 0, 0]) if rank == 0 else torch.tensor([0, 5.0, 0, 0])
+        )
+        layer.gate.weight.zero_()
+    layer.train()
+    layer.assign(torch.randn(64, 8), torch.ones(64, dtype=torch.long))
+    layer.update_bias()
+    torch.save(layer.ebias, f"{out}.{rank}")
+    torch.distributed.destroy_process_group()
+
+
+def test_sigmoid_router_balances_on_loads_from_every_rank(tmp_path: Path) -> None:
+    """The bias update sums loads over ranks, so every rank applies the same update."""
+    out = str(tmp_path / "bias")
+    torch.multiprocessing.spawn(
+        _balance_worker, args=(f"file://{tmp_path / 'init'}", out), nprocs=2, join=True
+    )
+    b0, b1 = torch.load(f"{out}.0"), torch.load(f"{out}.1")
+    assert torch.equal(b0, b1)
+    # rank 0 sends its 64 tokens to expert 0 and rank 1 to expert 1: on the summed load both are
+    # overloaded (a rank seeing only its own load would raise the other's bias).
+    assert (b0[:2] < 0).all()
+    assert (b0[2:] > 0).all()
 
 
 def test_distributed_muon_matches_single_process(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from enum import StrEnum
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn.functional import softmax
 
@@ -25,6 +26,22 @@ class Routing(StrEnum):
 
     ELEMENT = "element"
     LOSS_FREE = "loss_free"
+
+
+class Gate(StrEnum):
+    """Loss-free router construction.
+
+    `SIGMOID` follows DeepSeek-V3's auxiliary-loss-free router (Wang et al., arXiv 2408.15664):
+    per-expert sigmoid affinities, a balancing bias added only for the top-1 choice, the chosen
+    affinity (unnormalized, so the gate keeps a gradient under top-1) as the output weight, and one
+    bias update per optimizer step from the expert loads summed over every micro-batch and GPU.
+    The gate weights train with AdamW. `SOFTMAX` is the original construction: softmax weights,
+    a bias step every forward pass from a running load average, and the gate on Muon; kept so
+    earlier runs can be loaded and compared.
+    """
+
+    SIGMOID = "sigmoid"
+    SOFTMAX = "softmax"
 
 
 class ElementGroups(StrEnum):
@@ -130,6 +147,7 @@ class ExpertFFN(nn.Module):
         gated: bool = False,
         matched: bool = True,
         bias: bool | None = None,
+        gate: Gate = Gate.SIGMOID,
     ) -> None:
         """Initialize expert weights and the router.
 
@@ -145,6 +163,7 @@ class ExpertFFN(nn.Module):
             gated: SwiGLU experts instead of SiLU experts
             matched: shrink the SwiGLU hidden width to the SiLU parameter count
             bias: add biases (default: SiLU experts have them, SwiGLU experts do not)
+            gate: loss-free router construction
         """
         super().__init__()
         self.num_experts = num_experts
@@ -164,10 +183,20 @@ class ExpertFFN(nn.Module):
             self.register_parameter("b1", None)
             self.register_parameter("b2", None)
         self.register_buffer("z2e", element_to_expert(num_elements, num_experts, element_groups))
+        self.gate_style = Gate(gate)
+        # Tokens per expert since the last bias update; a plain tensor rather than a buffer so
+        # data-parallel buffer broadcasting does not overwrite each GPU's count with GPU 0's.
+        self.load_count: Tensor | None = None
         if self.routing == Routing.LOSS_FREE:
             self.gate = nn.Linear(d, num_experts)
             self.register_buffer("ebias", torch.zeros(num_experts))
-            self.register_buffer("load_ema", torch.full((num_experts,), 1 / num_experts))
+            if self.gate_style == Gate.SOFTMAX:
+                self.register_buffer("load_ema", torch.full((num_experts,), 1 / num_experts))
+
+    @property
+    def balances_per_step(self) -> bool:
+        """Whether the trainer must call `update_bias` once per optimizer step."""
+        return self.routing == Routing.LOSS_FREE and self.gate_style == Gate.SIGMOID
 
     def assign(self, x: Tensor, z: Tensor) -> tuple[Tensor, Tensor | None]:
         """Choose an expert for each token.
@@ -183,14 +212,54 @@ class ExpertFFN(nn.Module):
         if self.routing == Routing.ELEMENT or self.num_experts == 1:
             return self.z2e[z], None
         scores = self.gate(x)
+        if self.gate_style == Gate.SIGMOID:
+            affinity = torch.sigmoid(scores.float())
+            chosen = (affinity + self.ebias).argmax(dim=-1)
+            if self.training:
+                self._count(chosen)
+            return chosen, affinity.gather(1, chosen[:, None])
         chosen = (scores + self.ebias).argmax(dim=-1)
         if self.training:
-            self._update_bias(chosen)
+            self._update_bias_ema(chosen)
         prob = softmax(scores.float(), dim=-1).gather(1, chosen[:, None])
         return chosen, prob
 
     @torch.no_grad()
-    def _update_bias(self, chosen: Tensor) -> None:
+    def _count(self, chosen: Tensor) -> None:
+        counts = torch.bincount(chosen, minlength=self.num_experts).float()
+        if self.load_count is None or self.load_count.device != counts.device:
+            self.load_count = torch.zeros_like(counts)
+        self.load_count += counts
+
+    @torch.no_grad()
+    def pending_load(self) -> Tensor:
+        """Tokens routed to each expert since the last bias update (zeros if none)."""
+        if self.load_count is None:
+            return self.ebias.new_zeros(self.num_experts)
+        return self.load_count
+
+    @torch.no_grad()
+    def update_bias(self, load: Tensor | None = None) -> None:
+        """Move each balancing bias one step toward equal expert load, then reset the count.
+
+        b_k += rate * sign(mean load - load_k), DeepSeek-V3's rule. `load` is the token count per
+        expert over the whole optimizer step (summed over GPUs by the caller); by default this
+        layer's own count, all-reduced when running distributed.
+
+        Args:
+            load: tokens per expert for this step
+        """
+        if load is None:
+            load = self.pending_load().clone()
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(load)
+        if load.sum() > 0:
+            self.ebias += self.bias_rate * torch.sign(load.mean() - load)
+        if self.load_count is not None:
+            self.load_count.zero_()
+
+    @torch.no_grad()
+    def _update_bias_ema(self, chosen: Tensor) -> None:
         frac = torch.bincount(chosen, minlength=self.num_experts).float() / chosen.numel()
         self.load_ema.mul_(self.load_decay).add_((1 - self.load_decay) * frac)
         self.ebias += self.bias_rate * torch.sign(1 / self.num_experts - self.load_ema)
