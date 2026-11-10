@@ -203,6 +203,16 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
         for n, m in model.named_modules()
         if isinstance(m, ExpertFFN) and m.balances_per_step
     }
+    experts = (
+        {
+            f"{n}.{w}"
+            for n, m in model.named_modules()
+            if isinstance(m, ExpertFFN) and m.num_experts > 1
+            for w in ("W1", "W2")
+        }
+        if o.experts_adamw
+        else set()
+    )
     muon_groups: dict[tuple[bool, int], list[Tensor]] = {}
     rest, exempt = [], []
     for name, p in model.named_parameters():
@@ -213,6 +223,7 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
             or not name.startswith("blocks.")
             or p.ndim < 2
             or name in router
+            or name in experts
         ):
             rest.append(p)
         else:
