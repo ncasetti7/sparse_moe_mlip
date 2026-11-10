@@ -426,6 +426,23 @@ def test_sigmoid_router_gate_trains_with_adamw() -> None:
         assert "blocks.0.ffn.W1" in muon
 
 
+def test_experts_adamw_moves_only_routed_experts() -> None:
+    """`experts_adamw` moves routed expert matrices to AdamW; attention and dense FFNs keep Muon."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2))
+    for flag in (False, True):
+        opt = build_optimizer(model, OptimSection(optimizer="muon", experts_adamw=flag))
+        names = {id(p): n for n, p in model.named_parameters()}
+        muon = {names[id(p)] for g in opt.param_groups if g.get("muon") for p in g["params"]}
+        routed = {"blocks.0.ffn.W1", "blocks.0.ffn.W2"} & muon
+        assert routed == (set() if flag else {"blocks.0.ffn.W1", "blocks.0.ffn.W2"})
+        assert {"blocks.0.qkv.weight", "blocks.0.o.weight", "blocks.0.global_ffn.W1"} <= muon
+    dense = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=1))
+    opt = build_optimizer(dense, OptimSection(optimizer="muon", experts_adamw=True))
+    names = {id(p): n for n, p in dense.named_parameters()}
+    muon = {names[id(p)] for g in opt.param_groups if g.get("muon") for p in g["params"]}
+    assert "blocks.0.ffn.W1" in muon
+
+
 def test_vector_decay_exemption_matches_huggingface() -> None:
     """With `decay_vectors: false`, biases and norm gains skip decay; weight matrices keep it."""
     model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2, bias=True))

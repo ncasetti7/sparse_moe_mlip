@@ -186,6 +186,9 @@ class OptimSection(_Strict):
     and everything else uses AdamW with `lr` and `weight_decay`; the schedule scales both.
     `decay_vectors: false` exempts biases and norm gains from weight decay, as Hugging Face's
     Trainer (used by Kreiman et al.) does.
+    `experts_adamw: true` (Muon only) moves the routed experts' weight matrices to AdamW with `lr`
+    and `weight_decay`, keeping Muon for attention and dense FFNs: Muon's fixed-size orthogonalized
+    update may amplify the noisy gradients of experts that see few tokens per step.
     """
 
     optimizer: Optimizer = Optimizer.ADAMW
@@ -195,6 +198,7 @@ class OptimSection(_Strict):
     muon_weight_decay: float = 1e-4
     muon_style: MuonStyle = MuonStyle.KELLER
     decay_vectors: bool = True
+    experts_adamw: bool = False
     epochs: int = 100
     warmup_fraction: float = Field(0.1, ge=0, lt=1)
     schedule: Schedule = Schedule.COSINE
