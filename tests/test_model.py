@@ -187,6 +187,42 @@ def test_sigmoid_router_gate_receives_gradient() -> None:
     assert layer.gate.weight.grad.abs().sum() > 0
 
 
+def test_unit_gate_reproduces_identical_experts_whatever_the_gate() -> None:
+    """With identical experts the unit gate reproduces the single expert for any gate weights."""
+    torch.manual_seed(0)
+    dense = ExpertFFN(8, 16, 1, gated=True)
+    layer = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE, gate=Gate.SIGMOID_UNIT, gated=True)
+    with torch.no_grad():
+        layer.W1.copy_(dense.W1.expand_as(layer.W1))
+        layer.W2.copy_(dense.W2.expand_as(layer.W2))
+        layer.gate.weight.normal_(std=3.0)
+    x, z = torch.randn(32, 8), torch.ones(32, dtype=torch.long)
+    assert_allclose(layer(x, z).detach(), dense(x, z).detach(), rtol=1e-6, atol=1e-6)
+
+
+def test_unit_gate_gradient_is_sigmoid_gradient_over_affinity() -> None:
+    """The unit gate's gate gradient equals the sigmoid gate's divided by the chosen affinity."""
+    torch.manual_seed(0)
+    unit = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE, gate=Gate.SIGMOID_UNIT)
+    plain = ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE)
+    plain.load_state_dict(unit.state_dict())
+    x, z = torch.randn(1, 8), torch.ones(1, dtype=torch.long)
+    unit(x, z).sum().backward()
+    plain(x, z).sum().backward()
+    _, affinity = plain.assign(x, z)
+    assert affinity is not None
+    assert unit.gate.weight.grad is not None
+    assert plain.gate.weight.grad is not None
+    assert_allclose(
+        unit.gate.weight.grad, plain.gate.weight.grad / affinity.item(), rtol=1e-5, atol=1e-7
+    )
+
+
+def test_unit_gate_balances_per_step() -> None:
+    """The unit gate uses the per-step bias update and AdamW like the sigmoid gate."""
+    assert ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE, gate=Gate.SIGMOID_UNIT).balances_per_step
+
+
 @mark.parametrize("routing", [Routing.ELEMENT, Routing.LOSS_FREE])
 @mark.parametrize("cfg", VARIANTS)
 def test_energy_is_translation_invariant(routing: Routing, cfg: ModelConfig) -> None:
