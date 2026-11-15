@@ -37,10 +37,15 @@ class Gate(StrEnum):
     bias update per optimizer step from the expert loads summed over every micro-batch and GPU.
     The gate weights train with AdamW. `SOFTMAX` is the original construction: softmax weights,
     a bias step every forward pass from a running load average, and the gate on Muon; kept so
-    earlier runs can be loaded and compared.
+    earlier runs can be loaded and compared. `SIGMOID_UNIT` is `SIGMOID` with an output weight of
+    exactly one in the forward pass (affinity / affinity.detach()), so the gate chooses the expert
+    without rescaling its output but receives the gradient of `SIGMOID` divided by the affinity.
+    Upcycling a dense checkpoint needs this: every expert then reproduces the dense output however
+    the gate moves.
     """
 
     SIGMOID = "sigmoid"
+    SIGMOID_UNIT = "sigmoid_unit"
     SOFTMAX = "softmax"
 
 
@@ -196,7 +201,7 @@ class ExpertFFN(nn.Module):
     @property
     def balances_per_step(self) -> bool:
         """Whether the trainer must call `update_bias` once per optimizer step."""
-        return self.routing == Routing.LOSS_FREE and self.gate_style == Gate.SIGMOID
+        return self.routing == Routing.LOSS_FREE and self.gate_style != Gate.SOFTMAX
 
     def assign(self, x: Tensor, z: Tensor) -> tuple[Tensor, Tensor | None]:
         """Choose an expert for each token.
@@ -212,12 +217,15 @@ class ExpertFFN(nn.Module):
         if self.routing == Routing.ELEMENT or self.num_experts == 1:
             return self.z2e[z], None
         scores = self.gate(x)
-        if self.gate_style == Gate.SIGMOID:
+        if self.gate_style != Gate.SOFTMAX:
             affinity = torch.sigmoid(scores.float())
             chosen = (affinity + self.ebias).argmax(dim=-1)
             if self.training:
                 self._count(chosen)
-            return chosen, affinity.gather(1, chosen[:, None])
+            weight = affinity.gather(1, chosen[:, None])
+            if self.gate_style == Gate.SIGMOID_UNIT:
+                weight = weight / weight.detach()
+            return chosen, weight
         chosen = (scores + self.ebias).argmax(dim=-1)
         if self.training:
             self._update_bias_ema(chosen)
