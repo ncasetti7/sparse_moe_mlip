@@ -34,11 +34,12 @@ from sparse_moe_mlip.train.config import (
     OptimSection,
     Precision,
     RunConfig,
+    Schedule,
     TargetScaling,
 )
 from sparse_moe_mlip.train.distributed import Context, all_reduce_sum, setup, teardown
 from sparse_moe_mlip.train.muon import MuonAdamW
-from sparse_moe_mlip.train.schedule import lr_multiplier
+from sparse_moe_mlip.train.schedule import lr_multiplier, plateau_update
 
 LAST = "last.pt"
 BEST = "best.pt"
@@ -461,6 +462,30 @@ class Trainer:
         )
         self._save(LAST)
 
+    def _plateau(self, val: float) -> None:
+        """Cut the learning rate on a validation plateau, or end training after the last cut."""
+        o, p = self.cfg.optim, self.progress
+        p.plateau_ref, p.plateau_waited, plateau = plateau_update(
+            val,
+            p.plateau_ref,
+            p.plateau_waited,
+            patience=o.plateau_patience,
+            threshold=o.plateau_threshold,
+        )
+        if not plateau:
+            return
+        if p.plateau_cuts >= o.plateau_cuts:
+            p.done = True
+            message = f"Plateau after {p.plateau_cuts} learning-rate cuts; training ends."
+        else:
+            p.plateau_cuts += 1
+            p.lr_scale *= o.plateau_factor
+            message = (
+                f"Plateau at epoch {p.epoch}; learning-rate scale {p.lr_scale:g} "
+                f"(cut {p.plateau_cuts} of {o.plateau_cuts})."
+            )
+        self._notify(f"plateau at epoch {p.epoch}", message)
+
     def _epoch_plan(self, epoch: int) -> tuple[list[np.ndarray], Tensor]:
         """Return this rank's micro-batches for an epoch and the atoms in each optimizer step."""
         data = self.cfg.data
@@ -698,6 +723,8 @@ class Trainer:
                     if name == cfg.data.primary_val and val["force_mae"] < p.best_val:
                         p.best_val, p.best_epoch = val["force_mae"], p.epoch
                         self._save(BEST)
+                    if name == cfg.data.primary_val and cfg.optim.schedule == Schedule.PLATEAU:
+                        self._plateau(val["force_mae"])
                 row |= {"best_val_force_mae": p.best_val, "best_epoch": float(p.best_epoch)}
             self._log(row)
             self._save(LAST)
