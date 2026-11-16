@@ -16,7 +16,7 @@ from sparse_moe_mlip.train import trainer as trainer_module
 from sparse_moe_mlip.train.config import Loss, OptimSection, RunConfig, Schedule
 from sparse_moe_mlip.train.distributed import Context
 from sparse_moe_mlip.train.muon import MuonAdamW
-from sparse_moe_mlip.train.schedule import lr_multiplier
+from sparse_moe_mlip.train.schedule import lr_multiplier, plateau_update
 from sparse_moe_mlip.train.trainer import (
     LAST,
     RESTART,
@@ -106,6 +106,48 @@ def test_wsd_schedule_decays_only_in_final_fraction() -> None:
     """Warmup-stable-decay holds the peak until the final decay fraction."""
     assert lr_multiplier(79, 100, 0, Schedule.WSD, decay_fraction=0.2) == approx(1)
     assert lr_multiplier(90, 100, 0, Schedule.WSD, min_mult=0, decay_fraction=0.2) == approx(0.5)
+
+
+def test_plateau_reference_moves_only_on_real_improvement() -> None:
+    """Small gains do not reset the wait; they count only once they add up past the threshold."""
+    state, plateaus = (float("inf"), 0), []
+    for val in [1.0, 0.997, 0.994, 0.991, 0.98, 0.98, 0.98]:
+        ref, waited, plateau = plateau_update(val, *state, patience=3, threshold=0.01)
+        state = (ref, waited)
+        plateaus.append(plateau)
+    assert plateaus == [False, False, False, True, False, False, False]
+    assert state == (0.98, 2)
+
+
+def test_plateau_schedule_cuts_learning_rate_then_stops(
+    data: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Each validation plateau scales every learning rate down; the one after the last cut stops.
+
+    Training then ends before `epochs`.
+    """
+    errors = iter([1.0, 1.0, 0.5, 0.5, 0.5])
+    monkeypatch.setattr(
+        trainer_module, "evaluate", lambda *a, **k: {"force_mae": next(errors), "energy_mae": 1.0}
+    )
+    cfg = _config(
+        data,
+        tmp_path / "run",
+        20,
+        Schedule.PLATEAU,
+        warmup=0.0,
+        plateau_patience=1,
+        plateau_cuts=2,
+    )
+    trainer = Trainer(cfg, CPU)
+    progress = trainer.fit()
+    assert (progress.done, progress.epoch, progress.plateau_cuts) == (True, 5, 2)
+    assert progress.lr_scale == approx(0.25)
+    assert trainer.opt.param_groups[0]["lr"] == approx(0.25 * 3e-3)
+    lrs = [float(r["lr"]) for r in csv.DictReader((tmp_path / "run" / "metrics.csv").open())]
+    assert lrs == approx([3e-3, 3e-3, 1.5e-3, 1.5e-3, 0.75e-3])
+    resumed = Trainer(cfg, CPU).progress
+    assert (resumed.plateau_ref, resumed.plateau_cuts, resumed.done) == (0.5, 2, True)
 
 
 def test_rotations_preserve_lengths() -> None:

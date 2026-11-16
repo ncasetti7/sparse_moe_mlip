@@ -20,6 +20,9 @@ class Progress:
         done: whether training has finished
         lr_scale: learning-rate factor, halved at each restart after a loss spike
         restarts: restarts after loss spikes so far
+        plateau_ref: validation error that last counted as an improvement, for `schedule: plateau`
+        plateau_waited: evaluations since `plateau_ref` was set
+        plateau_cuts: learning-rate reductions on plateaus so far
     """
 
     epoch: int = 0
@@ -30,6 +33,9 @@ class Progress:
     done: bool = False
     lr_scale: float = 1.0
     restarts: int = 0
+    plateau_ref: float = float("inf")
+    plateau_waited: int = 0
+    plateau_cuts: int = 0
 
 
 def save(path: Path, model: nn.Module, opt: torch.optim.Optimizer, progress: Progress) -> None:

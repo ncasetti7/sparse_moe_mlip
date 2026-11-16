@@ -26,6 +26,7 @@ class Schedule(StrEnum):
     COSINE = "cosine"
     WSD = "wsd"
     CONSTANT = "constant"
+    PLATEAU = "plateau"
 
 
 class Loss(StrEnum):
@@ -193,6 +194,11 @@ class OptimSection(_Strict):
     biases of feed-forward layers with more than one expert), whichever optimizer holds it, and the
     schedule scales it with the rest: upcycled experts start as copies of a dense layer and need to
     move further than the shared weights, which a low learning rate keeps near the dense solution.
+    `schedule: plateau` holds the peak after warmup and multiplies every learning rate by
+    `plateau_factor` whenever the primary validation force error has not improved on its reference
+    by more than the relative `plateau_threshold` for `plateau_patience` evaluations (the reference
+    moves only on such an improvement, as in PyTorch's ReduceLROnPlateau). After `plateau_cuts`
+    reductions the next plateau ends training; `epochs` is then only an upper limit.
     """
 
     optimizer: Optimizer = Optimizer.ADAMW
@@ -209,6 +215,10 @@ class OptimSection(_Strict):
     schedule: Schedule = Schedule.COSINE
     min_lr_mult: float = 0.05
     decay_fraction: float = 0.2
+    plateau_patience: int = Field(3, ge=1)
+    plateau_threshold: float = Field(0.01, ge=0, lt=1)
+    plateau_factor: float = Field(0.5, gt=0, lt=1)
+    plateau_cuts: int = Field(6, ge=0)
     grad_clip: float = 100
     loss: Loss = Loss.L2MAE
     energy_weight: float = 1
