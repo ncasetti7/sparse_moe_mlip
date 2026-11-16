@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -237,8 +238,15 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
         {"params": rest, "lr": o.lr, "weight_decay": o.weight_decay},
         {"params": exempt, "lr": o.lr, "weight_decay": 0.0},
     ]
+    routed = {
+        id(getattr(m, w))
+        for m in model.modules()
+        if isinstance(m, ExpertFFN) and m.num_experts > 1
+        for w in ("W1", "W2", "b1", "b2")
+        if getattr(m, w) is not None
+    }
     if o.optimizer == Optimizer.ADAMW:
-        groups = [{**g, "base_lr": o.lr} for g in adamw if g["params"]]
+        groups = [{**g, "base_lr": g["lr"]} for g in _boost(adamw, routed, o.expert_lr_mult)]
         return torch.optim.AdamW(groups, lr=o.lr, weight_decay=o.weight_decay)
     muon = {"lr": o.muon_lr, "weight_decay": o.muon_weight_decay, "muon": True}
     groups = [
@@ -248,7 +256,27 @@ def build_optimizer(model: nn.Module, o: OptimSection) -> torch.optim.Optimizer:
             for (in_out, split), ps in sorted(muon_groups.items())
         ),
     ]
-    return MuonAdamW(g for g in groups if g["params"])
+    return MuonAdamW(_boost(groups, routed, o.expert_lr_mult))
+
+
+def _boost(groups: list[dict[str, Any]], ids: set[int], mult: float) -> list[dict[str, Any]]:
+    """Move the parameters in `ids` to copies of their groups with `mult` times the learning rate.
+
+    Args:
+        groups: parameter groups, each with `params` and `lr`
+        ids: `id()` of the parameters to boost
+        mult: learning-rate multiplier (1 leaves the groups as they are)
+
+    Returns:
+        Non-empty parameter groups
+    """
+    if mult == 1:
+        return [g for g in groups if g["params"]]
+    out = []
+    for g in groups:
+        out.append({**g, "params": [p for p in g["params"] if id(p) not in ids]})
+        out.append({**g, "params": [p for p in g["params"] if id(p) in ids], "lr": g["lr"] * mult})
+    return [g for g in out if g["params"]]
 
 
 def _drop_rows_after(path: Path, column: str, last: float) -> None:

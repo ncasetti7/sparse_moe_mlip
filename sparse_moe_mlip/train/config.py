@@ -189,6 +189,10 @@ class OptimSection(_Strict):
     `experts_adamw: true` (Muon only) moves the routed experts' weight matrices to AdamW with `lr`
     and `weight_decay`, keeping Muon for attention and dense FFNs: Muon's fixed-size orthogonalized
     update may amplify the noisy gradients of experts that see few tokens per step.
+    `expert_lr_mult` multiplies the learning rate of every routed expert parameter (weights and
+    biases of feed-forward layers with more than one expert), whichever optimizer holds it, and the
+    schedule scales it with the rest: upcycled experts start as copies of a dense layer and need to
+    move further than the shared weights, which a low learning rate keeps near the dense solution.
     """
 
     optimizer: Optimizer = Optimizer.ADAMW
@@ -199,6 +203,7 @@ class OptimSection(_Strict):
     muon_style: MuonStyle = MuonStyle.KELLER
     decay_vectors: bool = True
     experts_adamw: bool = False
+    expert_lr_mult: float = Field(1.0, gt=0)
     epochs: int = 100
     warmup_fraction: float = Field(0.1, ge=0, lt=1)
     schedule: Schedule = Schedule.COSINE
