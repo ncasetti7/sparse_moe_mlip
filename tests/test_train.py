@@ -443,6 +443,34 @@ def test_experts_adamw_moves_only_routed_experts() -> None:
     assert "blocks.0.ffn.W1" in muon
 
 
+def _param_lrs(model: torch.nn.Module, o: OptimSection) -> dict[str, float]:
+    opt = build_optimizer(model, o)
+    names = {id(p): n for n, p in model.named_parameters()}
+    for g in opt.param_groups:
+        assert g["base_lr"] == g["lr"]
+    return {names[id(p)]: g["lr"] for g in opt.param_groups for p in g["params"]}
+
+
+@mark.parametrize("optimizer", ["adamw", "muon"])
+def test_expert_lr_mult_boosts_only_routed_experts(optimizer: str) -> None:
+    """`expert_lr_mult` scales routed expert weights and biases; everything else keeps its rate."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2, bias=True))
+    o = OptimSection(optimizer=optimizer, lr=1e-4, muon_lr=1e-2, decay_vectors=False)
+    base = _param_lrs(model, o)
+    boosted = _param_lrs(model, o.model_copy(update={"expert_lr_mult": 8.0}))
+    assert set(base) == set(boosted)
+    routed = {f"blocks.0.ffn.{w}" for w in ("W1", "W2", "b1", "b2")}
+    for name, lr in boosted.items():
+        assert lr == approx(base[name] * (8.0 if name in routed else 1.0)), name
+
+
+def test_expert_lr_mult_leaves_dense_models_alone() -> None:
+    """A dense model has no routed experts, so the multiplier changes no learning rate."""
+    model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=1, bias=True))
+    o = OptimSection(optimizer="muon")
+    assert _param_lrs(model, o.model_copy(update={"expert_lr_mult": 8.0})) == _param_lrs(model, o)
+
+
 def test_vector_decay_exemption_matches_huggingface() -> None:
     """With `decay_vectors: false`, biases and norm gains skip decay; weight matrices keep it."""
     model = AtomTransformer(ModelConfig(d=16, heads=2, layers=1, experts=2, bias=True))
