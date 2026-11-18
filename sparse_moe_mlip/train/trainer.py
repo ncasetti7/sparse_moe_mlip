@@ -718,7 +718,12 @@ class Trainer:
             }
             if p.epoch % cfg.run.eval_every == 0 or p.epoch == cfg.optim.epochs:
                 for name in cfg.data.val:
-                    val = evaluate(self.model, self._val_batches(name), ctx.device, bf16=self.bf16)
+                    val = evaluate(
+                        self.model,
+                        self._val_batches(name),
+                        ctx.device,
+                        precision=cfg.run.eval_precision,
+                    )
                     row |= {f"{name}_{k}": v for k, v in val.items()}
                     if name == cfg.data.primary_val and val["force_mae"] < p.best_val:
                         p.best_val, p.best_epoch = val["force_mae"], p.epoch

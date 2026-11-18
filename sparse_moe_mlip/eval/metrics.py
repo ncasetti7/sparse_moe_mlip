@@ -6,6 +6,7 @@ import torch
 from torch import Tensor, nn
 
 from sparse_moe_mlip.data.packed import Batch
+from sparse_moe_mlip.model.precision import Precision, precision_context
 from sparse_moe_mlip.train.distributed import all_reduce_sum
 
 GROUPS = ("neutral_closed", "charged_closed", "neutral_open", "charged_open")
@@ -101,7 +102,7 @@ def evaluate(
     batches: Iterable[Batch],
     device: torch.device,
     *,
-    bf16: bool,
+    precision: Precision,
     sources: Sequence[str] | None = None,
 ) -> dict[str, float]:
     """Compute validation errors over every batch on this process, reduced across processes.
@@ -110,7 +111,7 @@ def evaluate(
         model: model to evaluate
         batches: CPU batches assigned to this process
         device: device to run on
-        bf16: run the forward pass in bf16 autocast
+        precision: precision of the forward passes
         sources: source names indexed by `Batch.source`, to also report per-source errors
 
     Returns:
@@ -123,7 +124,7 @@ def evaluate(
     with torch.no_grad():
         for cpu_batch in batches:
             batch = cpu_batch.to(device)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+            with precision_context(precision, device.type):
                 energy, forces = model(batch.z, batch.pos, batch.mask, batch.charge, batch.spin)
             by_state.add(charge_spin_group(batch.charge, batch.spin), batch, energy, forces)
             if by_source is not None:
