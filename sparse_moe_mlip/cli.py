@@ -64,16 +64,15 @@ def _bench(args: argparse.Namespace) -> None:
             direct_forces=not args.conservative,
         )
         row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
-        row["precision"] = str(args.precision) + ("-cast" if args.cast else "")
+        row["precision"] = str(args.precision)
         if args.kind == "train":
             t = time_training_step(cfg, batch, precision=args.precision)
             row |= {"total": t.total_params, "active": t.active_params, "ms_step": t.ms}
             row["peak_gb"] = t.peak_gb
             row["gpu_h_per_4m_epoch"] = t.gpu_hours_per_4m_epoch
         else:
-            kw = {"precision": args.precision, "cast": args.cast}
-            moe = time_inference(cfg, batch, **kw)
-            dense = time_inference(dense_equivalent(cfg), batch, **kw)
+            moe = time_inference(cfg, batch, precision=args.precision)
+            dense = time_inference(dense_equivalent(cfg), batch, precision=args.precision)
             row |= {"total": moe.total_params, "active": moe.active_params}
             row |= {"ms_moe": moe.ms, "ms_dense": dense.ms, "speedup": dense.ms / moe.ms}
         print(json.dumps(row), flush=True)
@@ -125,11 +124,6 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--atoms", type=int, default=128)
     p_bench.add_argument("--conservative", action="store_true")
     p_bench.add_argument("--precision", type=Precision, choices=list(Precision), default="bf16")
-    p_bench.add_argument(
-        "--cast",
-        action="store_true",
-        help="inference: cast the whole model to the precision instead of autocasting",
-    )
     args = parser.parse_args(argv)
     match args.command:
         case "train":
