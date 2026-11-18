@@ -30,7 +30,9 @@ def _run_dir(run: Path) -> Path:
     return RunConfig.from_yaml(run).run.out_dir if run.is_file() else run
 
 
-def _eval(config: Path, weights: Path, split: str | None) -> dict[str, float]:
+def _eval(
+    config: Path, weights: Path, split: str | None, precision: Precision | None
+) -> dict[str, float]:
     cfg = RunConfig.from_yaml(config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = split or cfg.data.primary_val
@@ -44,8 +46,8 @@ def _eval(config: Path, weights: Path, split: str | None) -> dict[str, float]:
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True)["model"])
     bs = cfg.data.val_batch_size
     batches = (ds.batch(range(i, min(i + bs, len(ds))), offset) for i in range(0, len(ds), bs))
-    bf16 = cfg.run.precision == Precision.BF16
-    return evaluate(model, batches, device, bf16=bf16, sources=ds.sources)
+    precision = precision or cfg.run.eval_precision
+    return evaluate(model, batches, device, precision=precision, sources=ds.sources)
 
 
 def _bench(args: argparse.Namespace) -> None:
@@ -62,14 +64,16 @@ def _bench(args: argparse.Namespace) -> None:
             direct_forces=not args.conservative,
         )
         row: dict[str, float | int | str] = {"d": args.d, "experts": experts, "device": str(device)}
+        row["precision"] = str(args.precision) + ("-cast" if args.cast else "")
         if args.kind == "train":
-            t = time_training_step(cfg, batch, bf16=not args.fp32)
+            t = time_training_step(cfg, batch, precision=args.precision)
             row |= {"total": t.total_params, "active": t.active_params, "ms_step": t.ms}
             row["peak_gb"] = t.peak_gb
             row["gpu_h_per_4m_epoch"] = t.gpu_hours_per_4m_epoch
         else:
-            moe = time_inference(cfg, batch, bf16=not args.fp32)
-            dense = time_inference(dense_equivalent(cfg), batch, bf16=not args.fp32)
+            kw = {"precision": args.precision, "cast": args.cast}
+            moe = time_inference(cfg, batch, **kw)
+            dense = time_inference(dense_equivalent(cfg), batch, **kw)
             row |= {"total": moe.total_params, "active": moe.active_params}
             row |= {"ms_moe": moe.ms, "ms_dense": dense.ms, "speedup": dense.ms / moe.ms}
         print(json.dumps(row), flush=True)
@@ -104,6 +108,12 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("config", type=Path)
     p_eval.add_argument("checkpoint", type=Path)
     p_eval.add_argument("--split", help="'train' or a validation set name (default: the first)")
+    p_eval.add_argument(
+        "--precision",
+        type=Precision,
+        choices=list(Precision),
+        help="forward-pass precision (default: the run's validation precision)",
+    )
     p_bench = sub.add_parser("bench", help="time training steps or inference (production size)")
     p_bench.add_argument("kind", choices=["train", "speedup"])
     p_bench.add_argument("--d", type=int, default=PRODUCTION.d)
@@ -114,7 +124,12 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--molecules", type=int, default=64)
     p_bench.add_argument("--atoms", type=int, default=128)
     p_bench.add_argument("--conservative", action="store_true")
-    p_bench.add_argument("--fp32", action="store_true")
+    p_bench.add_argument("--precision", type=Precision, choices=list(Precision), default="bf16")
+    p_bench.add_argument(
+        "--cast",
+        action="store_true",
+        help="inference: cast the whole model to the precision instead of autocasting",
+    )
     args = parser.parse_args(argv)
     match args.command:
         case "train":
@@ -139,6 +154,10 @@ def main(argv: list[str] | None = None) -> None:
         case "bench":
             _bench(args)
         case "eval":
-            print(json.dumps(_eval(args.config, args.checkpoint, args.split), indent=1))
+            print(
+                json.dumps(
+                    _eval(args.config, args.checkpoint, args.split, args.precision), indent=1
+                )
+            )
         case _:
             parser.error(f"unknown command {args.command}")

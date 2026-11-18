@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from sparse_moe_mlip.model import (
     BlockStyle,
@@ -18,6 +18,7 @@ from sparse_moe_mlip.model import (
     ModelConfig,
     Routing,
 )
+from sparse_moe_mlip.model.precision import Precision
 
 
 class Schedule(StrEnum):
@@ -72,13 +73,6 @@ class TargetScaling(StrEnum):
 
     NONE = "none"
     STD = "std"
-
-
-class Precision(StrEnum):
-    """Numerical precision of the forward and backward passes."""
-
-    BF16 = "bf16"
-    FP32 = "fp32"
 
 
 class _Strict(BaseModel):
@@ -237,17 +231,34 @@ class RunSection(_Strict):
     are appended to `steps.csv`. A new run can start from `init_from`'s weights; with
     `init_optimizer` it also takes that checkpoint's optimizer state (momenta, not learning
     rates), so a branch such as a cooldown continues the same optimization.
+
+    `precision` sets the training forward and backward passes (bf16 or fp32; fp16 training would
+    need loss scaling). `val_precision` sets the validation passes, which also drive the plateau
+    schedule; by default it follows `precision`.
     """
 
     out_dir: Path
     seed: int = 0
     precision: Precision = Precision.BF16
+    val_precision: Precision | None = None
     eval_every: int = 1
     log_every: int = 100
     checkpoint_minutes: float = 30
     max_hours: float | None = None
     init_from: Path | None = None
     init_optimizer: bool = False
+
+    @field_validator("precision")
+    @classmethod
+    def _no_fp16_training(cls, value: Precision) -> Precision:
+        if value == Precision.FP16:
+            raise ValueError("fp16 training needs loss scaling, which is not implemented")
+        return value
+
+    @property
+    def eval_precision(self) -> Precision:
+        """Precision of the validation passes."""
+        return self.val_precision or self.precision
 
 
 class RunConfig(_Strict):

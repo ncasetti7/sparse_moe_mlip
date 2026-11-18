@@ -2,12 +2,14 @@
 
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
 
 from sparse_moe_mlip.model import AtomTransformer, ModelConfig
+from sparse_moe_mlip.model.precision import Precision, precision_context
 
 PRODUCTION = ModelConfig(d=2048, heads=16, layers=12, experts=8, ffn_mult=4)
 OMOL_4M = 3_960_000
@@ -79,7 +81,7 @@ def time_training_step(
     cfg: ModelConfig,
     batch: tuple[Tensor, Tensor, Tensor],
     *,
-    bf16: bool = True,
+    precision: Precision = Precision.BF16,
     reps: int = 20,
     warmup: int = 3,
 ) -> Timing:
@@ -88,7 +90,7 @@ def time_training_step(
     Args:
         cfg: model configuration
         batch: atomic numbers, positions, and mask on the target device
-        bf16: use bf16 autocast
+        precision: precision of the forward and backward passes
         reps: timed steps
         warmup: untimed steps first
 
@@ -103,7 +105,7 @@ def time_training_step(
 
     def step() -> None:
         opt.zero_grad(set_to_none=True)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+        with precision_context(precision, device.type):
             energy, forces = model(z, pos, mask)
         loss = (forces.float() - target).pow(2).mean() + energy.float().pow(2).mean() * 1e-6
         loss.backward()
@@ -125,7 +127,8 @@ def time_inference(
     cfg: ModelConfig,
     batch: tuple[Tensor, Tensor, Tensor],
     *,
-    bf16: bool = True,
+    precision: Precision = Precision.BF16,
+    cast: bool = False,
     reps: int = 20,
     warmup: int = 5,
 ) -> Timing:
@@ -134,7 +137,11 @@ def time_inference(
     Args:
         cfg: model configuration
         batch: atomic numbers, positions, and mask on the target device
-        bf16: cast the model to bf16
+        precision: precision of the matrix multiplications
+        cast: cast the whole model, coordinates included, to the precision instead of
+            autocasting, which also puts the residual stream and heads in that precision (the
+            behavior of the benchmark before autocast was available here; faster but not the
+            accuracy of the trained model)
         reps: timed calls
         warmup: untimed calls first
 
@@ -143,12 +150,13 @@ def time_inference(
     """
     z, pos, mask = batch
     model = AtomTransformer(replace(cfg, direct_forces=True)).to(pos.device).eval()
-    if bf16:
-        model = model.to(torch.bfloat16)
-        pos = pos.to(torch.bfloat16)
+    if cast:
+        model = model.to(precision.dtype)
+        pos = pos.to(precision.dtype)
 
     def call() -> None:
-        with torch.no_grad():
+        context = nullcontext() if cast else precision_context(precision, pos.device.type)
+        with torch.no_grad(), context:
             model(z, pos, mask)
 
     ms = _time(call, reps, warmup, pos.device)
