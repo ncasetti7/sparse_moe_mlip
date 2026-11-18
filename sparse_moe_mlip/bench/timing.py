@@ -2,7 +2,6 @@
 
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import torch
@@ -128,7 +127,6 @@ def time_inference(
     batch: tuple[Tensor, Tensor, Tensor],
     *,
     precision: Precision = Precision.BF16,
-    cast: bool = False,
     reps: int = 20,
     warmup: int = 5,
 ) -> Timing:
@@ -138,10 +136,6 @@ def time_inference(
         cfg: model configuration
         batch: atomic numbers, positions, and mask on the target device
         precision: precision of the matrix multiplications
-        cast: cast the whole model, coordinates included, to the precision instead of
-            autocasting, which also puts the residual stream and heads in that precision (the
-            behavior of the benchmark before autocast was available here; faster but not the
-            accuracy of the trained model)
         reps: timed calls
         warmup: untimed calls first
 
@@ -150,13 +144,9 @@ def time_inference(
     """
     z, pos, mask = batch
     model = AtomTransformer(replace(cfg, direct_forces=True)).to(pos.device).eval()
-    if cast:
-        model = model.to(precision.dtype)
-        pos = pos.to(precision.dtype)
 
     def call() -> None:
-        context = nullcontext() if cast else precision_context(precision, pos.device.type)
-        with torch.no_grad(), context:
+        with torch.no_grad(), precision_context(precision, pos.device.type):
             model(z, pos, mask)
 
     ms = _time(call, reps, warmup, pos.device)
