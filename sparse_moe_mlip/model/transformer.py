@@ -7,7 +7,7 @@ from enum import StrEnum
 import torch
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.functional import scaled_dot_product_attention, silu
+from torch.nn.functional import pad, scaled_dot_product_attention, silu
 
 from sparse_moe_mlip.model.moe import ElementGroups, ExpertFFN, Gate, Routing
 
@@ -147,6 +147,66 @@ def _full_precision(x: Tensor) -> Tensor:
     return x.float() if x.dtype in {torch.bfloat16, torch.float16} else x
 
 
+class WindowError(ValueError):
+    """Attention window with a non-positive radius or a taper outside (0, radius)."""
+
+
+@dataclass(frozen=True, slots=True)
+class AttentionWindow:
+    """Distance window on atom-to-atom attention, for running trained models on large systems.
+
+    Each atom attends only to atoms within `radius`. Over the last `taper` before the radius a
+    cosine weight scales attention smoothly to zero, so energies and forces stay continuous as
+    atoms cross the edge. Charge, spin, and register tokens still attend to and are attended by
+    every atom.
+
+    Attributes:
+        radius: distance in Å beyond which atoms do not attend to each other
+        taper: width in Å of the cosine taper that ends at `radius`
+    """
+
+    radius: float
+    taper: float = 1
+
+    def __post_init__(self) -> None:
+        """Check that the taper fits inside the radius.
+
+        Raises:
+            WindowError: if `radius` is not positive or `taper` is not in (0, radius)
+        """
+        if not 0 < self.taper < self.radius:
+            raise WindowError(f"need 0 < taper < radius, got {self.taper} and {self.radius}")
+
+    def bias(self, pos: Tensor, mask: Tensor) -> Tensor:
+        """Additive attention bias between atoms: the log of each pair's taper weight.
+
+        Args:
+            pos: Cartesian coordinates in Å, shape (batch, atoms, 3)
+            mask: True for real atoms, shape (batch, atoms)
+
+        Returns:
+            Bias in fp32, shape (batch, atoms, atoms): 0 within `radius - taper`, -inf beyond
+            `radius`, and 0 for any pair with a padding atom
+
+        Examples:
+            >>> pos = torch.tensor([[[0.0, 0, 0], [3.5, 0, 0], [9.0, 0, 0]]])
+            >>> AttentionWindow(4, 1).bias(pos, torch.ones(1, 3, dtype=torch.bool))[0, 0]
+            tensor([ 0.0000, -0.6931,    -inf])
+        """
+        pos = _full_precision(pos)
+        d2 = (pos[:, :, None] - pos[:, None]).square().sum(-1)
+        inner = self.radius - self.taper
+        edge = d2 > inner**2
+        # The square root's gradient is undefined at zero distance, so take it only on the taper.
+        d = torch.where(edge, d2, torch.ones_like(d2)).sqrt()
+        t = ((d - inner) / self.taper).clamp(0, 1)
+        w = 0.5 * (1 + torch.cos(torch.pi * t))
+        tiny = torch.finfo(w.dtype).tiny
+        log_w = torch.where(w > 0, w.clamp(min=tiny).log(), -torch.inf)
+        pair = mask[:, :, None] & mask[:, None] & edge
+        return torch.where(pair, log_w, torch.zeros_like(log_w))
+
+
 class FullPrecisionRMSNorm(nn.RMSNorm):
     """RMSNorm computed in float32 whatever the input precision, returned in the input's dtype."""
 
@@ -250,7 +310,8 @@ class Block(nn.Module):
         Args:
             x: token features, global tokens first, shape (batch, tokens, d)
             mask: True for real tokens, shape (batch, atoms)
-            key_mask: attention mask over keys, shape (batch, 1, atoms, atoms)
+            key_mask: attention mask, shape (batch, 1, atoms, atoms): boolean (True attends) or an
+                additive float bias
             z: atomic numbers (0 for global tokens and padding), shape (batch, atoms)
 
         Returns:
@@ -265,6 +326,8 @@ class Block(nn.Module):
         )
         if self.qn is not None and self.kn is not None:
             q, k = self.qn(q), self.kn(k)
+        if key_mask.is_floating_point():
+            key_mask = key_mask.to(q.dtype)
         attn = scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         x = x + self.o(attn.transpose(1, 2).reshape(b, n, d))
         h = self.n2(x)
@@ -295,6 +358,8 @@ class AtomTransformer(nn.Module):
     The coordinate map runs in fp32 even under bf16 autocast: bf16 keeps 8 significant bits, so
     rounding coordinates of 8-16 Å moves atoms by up to 0.03 Å, enough to set a floor on the
     force error (88 meV/Å for the d1024 ceiling, 61 meV/Å with an fp32 map and the same weights).
+    Setting `window` to an `AttentionWindow` limits atom-to-atom attention to nearby atoms; it
+    is an inference option, unset in training.
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
@@ -305,6 +370,7 @@ class AtomTransformer(nn.Module):
         """
         super().__init__()
         self.cfg = cfg
+        self.window: AttentionWindow | None = None
         if cfg.embedding == Embedding.CONCAT:
             third = cfg.d // 3
             self.atom_token = nn.Parameter(torch.randn(third))
@@ -372,6 +438,7 @@ class AtomTransformer(nn.Module):
     def _features(
         self, z: Tensor, pos: Tensor, mask: Tensor, charge: Tensor | None, spin: Tensor | None
     ) -> Tensor:
+        window = None if self.window is None else self.window.bias(pos, mask)
         m = mask[..., None].to(pos.dtype)
         center = (pos * m).sum(1, keepdim=True) / m.sum(1, keepdim=True).clamp(min=1)
         with torch.autocast(pos.device.type, enabled=False):
@@ -393,6 +460,8 @@ class AtomTransformer(nn.Module):
             mask = torch.cat([mask.new_ones(mask.shape[0], g), mask], dim=1)
             z = torch.cat([z.new_zeros(z.shape[0], g), z], dim=1)
         key_mask = mask[:, None, None, :].expand(-1, 1, mask.shape[1], -1)
+        if window is not None:
+            key_mask = pad(window, (g, 0, g, 0)).masked_fill(~key_mask[:, 0], -torch.inf)[:, None]
         for blk in self.blocks:
             x = blk(x, mask, key_mask, z)
         return x[:, g:]

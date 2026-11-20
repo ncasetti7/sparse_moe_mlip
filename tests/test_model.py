@@ -4,11 +4,12 @@ from dataclasses import replace
 
 import torch
 from numpy.testing import assert_allclose
-from pytest import mark
+from pytest import mark, raises
 from torch import nn
 
 from sparse_moe_mlip.model import (
     AtomTransformer,
+    AttentionWindow,
     BlockStyle,
     ChargeSpin,
     Embedding,
@@ -18,7 +19,12 @@ from sparse_moe_mlip.model import (
 )
 from sparse_moe_mlip.model.dispatch import expert_ffn
 from sparse_moe_mlip.model.moe import ExpertFFN, Gate
-from sparse_moe_mlip.model.transformer import Block, FullPrecisionRMSNorm, GatedMLP
+from sparse_moe_mlip.model.transformer import (
+    Block,
+    FullPrecisionRMSNorm,
+    GatedMLP,
+    WindowError,
+)
 
 TINY = ModelConfig(d=16, heads=2, layers=2, experts=4, ffn_mult=2)
 EMBED = replace(TINY, charge_spin=ChargeSpin.EMBED)
@@ -496,3 +502,84 @@ def test_registers_join_the_global_tokens() -> None:
     model(WATER_Z, WATER_POS, WATER_MASK)
     assert KREIMAN.globals == 10
     assert seen == [10]
+
+
+# Two waters 4.6 Å apart: with a 5 Å window and 1 Å taper the O-O pair sits on the taper.
+DIMER_Z = torch.tensor([[8, 1, 1, 8, 1, 1, 0]])
+DIMER_POS = torch.cat(
+    [WATER_POS[:, :3], WATER_POS[:, :3] + torch.tensor([4.6, 0.5, 0]), WATER_POS[:, 3:]], 1
+)
+DIMER_MASK = DIMER_Z > 0
+
+
+@mark.parametrize("cfg", VARIANTS)
+def test_window_wider_than_molecule_changes_nothing(cfg: ModelConfig) -> None:
+    """An attention window wider than the molecule reproduces the unwindowed predictions."""
+    torch.manual_seed(0)
+    model = AtomTransformer(cfg).eval()
+    e0, f0 = model(DIMER_Z, DIMER_POS, DIMER_MASK)
+    model.window = AttentionWindow(50, 2)
+    e1, f1 = model(DIMER_Z, DIMER_POS, DIMER_MASK)
+    assert_allclose(e0.detach(), e1.detach(), rtol=1e-5, atol=1e-6)
+    assert_allclose(f0.detach(), f1.detach(), rtol=1e-5, atol=1e-6)
+
+
+def test_window_changes_predictions_when_atoms_fall_outside() -> None:
+    """A window narrower than the molecule changes what atoms attend to."""
+    torch.manual_seed(0)
+    model = AtomTransformer(TINY).eval()
+    e0, _ = model(DIMER_Z, DIMER_POS, DIMER_MASK)
+    model.window = AttentionWindow(3, 1)
+    e1, _ = model(DIMER_Z, DIMER_POS, DIMER_MASK)
+    assert (e0 - e1).abs().item() > 1e-4
+
+
+@mark.parametrize("cfg", VARIANTS)
+def test_window_ignores_padding(cfg: ModelConfig) -> None:
+    """Padding atoms leave windowed energies and real-atom forces unchanged."""
+    torch.manual_seed(0)
+    model = AtomTransformer(cfg).eval()
+    model.window = AttentionWindow(5, 1)
+    e0, f0 = model(DIMER_Z[:, :6], DIMER_POS[:, :6], DIMER_MASK[:, :6])
+    e1, f1 = model(DIMER_Z, DIMER_POS, DIMER_MASK)
+    assert_allclose(e0.detach(), e1.detach(), rtol=1e-5, atol=1e-6)
+    assert_allclose(f0.detach(), f1[:, :6].detach(), rtol=1e-5, atol=1e-6)
+
+
+def test_windowed_conservative_forces_match_finite_differences() -> None:
+    """Windowed conservative forces equal the finite-difference gradient on the taper."""
+    torch.manual_seed(0)
+    model = AtomTransformer(replace(TINY, direct_forces=False)).double().eval()
+    model.window = AttentionWindow(5, 1)
+    pos = DIMER_POS.double()
+    _, forces = model(DIMER_Z, pos.clone(), DIMER_MASK)
+    assert torch.isfinite(forces).all()
+    h = 1e-5
+    shift = torch.zeros_like(pos)
+    shift[0, 3, 0] = h
+    with torch.no_grad():
+        e_plus, _ = model(DIMER_Z, pos + shift, DIMER_MASK)
+        e_minus, _ = model(DIMER_Z, pos - shift, DIMER_MASK)
+    numeric = -(e_plus - e_minus) / (2 * h)
+    assert_allclose(forces[0, 3, 0].item(), numeric.item(), rtol=1e-4)
+
+
+def test_windowed_energy_is_continuous_at_the_radius() -> None:
+    """Energy changes smoothly as a molecule crosses the window radius."""
+    torch.manual_seed(0)
+    model = AtomTransformer(replace(TINY, charge_spin=ChargeSpin.NONE)).double().eval()
+    model.window = AttentionWindow(5, 1)
+    far = WATER_POS[:, :3].double()
+
+    def energy(sep: float) -> float:
+        pos = torch.cat([far, far + torch.tensor([sep, 0, 0]).double()], 1)
+        return model(DIMER_Z[:, :6], pos, DIMER_MASK[:, :6])[0].item()
+
+    # The O-O distance crosses 5 Å between these separations; the nearest H-H pair stays farther.
+    assert abs(energy(5 - 1e-6) - energy(5 + 1e-6)) < 1e-6
+
+
+def test_window_needs_taper_inside_radius() -> None:
+    """A taper as wide as the radius is rejected."""
+    with raises(WindowError):
+        AttentionWindow(2, 2)
