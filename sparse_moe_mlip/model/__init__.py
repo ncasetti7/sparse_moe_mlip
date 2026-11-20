@@ -3,6 +3,7 @@
 from sparse_moe_mlip.model.moe import ElementGroups, Gate, Routing
 from sparse_moe_mlip.model.transformer import (
     AtomTransformer,
+    AttentionWindow,
     BlockStyle,
     ChargeSpin,
     Embedding,
@@ -12,6 +13,7 @@ from sparse_moe_mlip.model.transformer import (
 
 __all__ = [
     "AtomTransformer",
+    "AttentionWindow",
     "BlockStyle",
     "ChargeSpin",
     "ElementGroups",
