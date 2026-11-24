@@ -184,6 +184,45 @@ def test_sigmoid_router_leaves_balanced_bias_alone() -> None:
     assert (layer.ebias == 0).all()
 
 
+def test_balance_band_one_is_deepseek_rule() -> None:
+    """A band of 1 moves the bias exactly as sign(mean load - load), ties included."""
+    torch.manual_seed(0)
+    for load in (torch.randint(0, 50, (8,)).float(), torch.tensor([3.0, 3, 3, 1, 5, 3, 0, 6])):
+        layer = ExpertFFN(8, 16, 8, routing=Routing.LOSS_FREE)
+        expected = layer.bias_rate * torch.sign(load.mean() - load)
+        layer.update_bias(load)
+        assert torch.equal(layer.ebias, expected)
+
+
+def test_balance_band_leaves_loads_inside_band_alone() -> None:
+    """With a band of 4 only experts above 4x or below 1/4 of the mean load are pushed."""
+    layer = ExpertFFN(8, 16, 8, routing=Routing.LOSS_FREE, balance_band=4.0)
+    rate = layer.bias_rate
+    # mean 10: 41 is above 40, 2 and 0 are below 2.5, the rest (3 included) lie inside
+    layer.update_bias(torch.tensor([41.0, 3.0, 2.0, 0.0, 9.0, 9.0, 8.0, 8.0]))
+    assert torch.equal(layer.ebias, rate * torch.tensor([-1.0, 0, 1, 1, 0, 0, 0, 0]))
+    # mean 10, every load inside the band (edges included): the bias does not move
+    layer.update_bias(torch.tensor([40.0, 2.5, 2.5, 5.0, 5.0, 10.0, 10.0, 5.0]))
+    assert torch.equal(layer.ebias, rate * torch.tensor([-1.0, 0, 1, 1, 0, 0, 0, 0]))
+
+
+def test_balance_band_below_one_is_rejected() -> None:
+    """A band narrower than the mean itself is meaningless."""
+    with raises(ValueError, match="balance_band"):
+        ExpertFFN(8, 16, 4, routing=Routing.LOSS_FREE, balance_band=0.5)
+
+
+def test_balance_band_reaches_every_layer() -> None:
+    """The model configuration's band is handed to every expert layer."""
+    model = AtomTransformer(
+        ModelConfig(d=16, heads=2, layers=2, experts=4, routing=Routing.LOSS_FREE, balance_band=3.0)
+    )
+    bands = [
+        m.balance_band for m in model.modules() if isinstance(m, ExpertFFN) and m.num_experts > 1
+    ]
+    assert bands == [3.0, 3.0]
+
+
 def test_sigmoid_router_gate_receives_gradient() -> None:
     """Under top-1 routing the gate still gets a gradient through the chosen affinity."""
     torch.manual_seed(0)

@@ -85,6 +85,8 @@ class ModelConfig:
         routing: expert assignment scheme
         element_groups: element-to-expert table for element routing
         gate: loss-free router construction (see `Gate`)
+        balance_band: loss-free balancing tolerance; expert loads within [mean / band, band * mean]
+            are left alone (1 balances every expert toward the mean load)
         num_elements: size of the atomic-number vocabulary
         charge_spin: how molecular charge and spin multiplicity enter the model
         block: transformer block and output-head design
@@ -112,6 +114,7 @@ class ModelConfig:
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
     gate: Gate = Gate.SIGMOID
+    balance_band: float = 1.0
     num_elements: int = 100
     charge_spin: ChargeSpin = ChargeSpin.TOKENS
     block: BlockStyle = BlockStyle.LLAMA
@@ -291,6 +294,7 @@ class Block(nn.Module):
             num_elements=cfg.num_elements,
             gated=llama,
             gate=cfg.gate,
+            balance_band=cfg.balance_band,
             matched=cfg.ffn_matched,
             bias=bias,
         )
