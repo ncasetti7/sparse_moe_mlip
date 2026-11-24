@@ -148,6 +148,7 @@ class ExpertFFN(nn.Module):
         element_groups: ElementGroups = ElementGroups.CHEMISTRY,
         num_elements: int = 100,
         bias_rate: float = 1e-3,
+        balance_band: float = 1.0,
         load_decay: float = 0.98,
         gated: bool = False,
         matched: bool = True,
@@ -164,6 +165,8 @@ class ExpertFFN(nn.Module):
             element_groups: element-to-expert table for element routing
             num_elements: size of the atomic-number vocabulary
             bias_rate: step size of the loss-free balancing bias
+            balance_band: loads within [mean / band, band * mean] leave the balancing bias alone
+                (1 pushes every expert toward the mean load, DeepSeek-V3's rule)
             load_decay: decay of the running expert-load average
             gated: SwiGLU experts instead of SiLU experts
             matched: shrink the SwiGLU hidden width to the SiLU parameter count
@@ -174,6 +177,9 @@ class ExpertFFN(nn.Module):
         self.num_experts = num_experts
         self.routing = Routing(routing)
         self.bias_rate = bias_rate
+        if balance_band < 1:
+            raise ValueError(f"balance_band must be >= 1, got {balance_band}")
+        self.balance_band = balance_band
         self.load_decay = load_decay
         self.gated = gated
         if gated and matched:
@@ -248,11 +254,13 @@ class ExpertFFN(nn.Module):
 
     @torch.no_grad()
     def update_bias(self, load: Tensor | None = None) -> None:
-        """Move each balancing bias one step toward equal expert load, then reset the count.
+        """Move each balancing bias one step toward the allowed load band, then reset the count.
 
-        b_k += rate * sign(mean load - load_k), DeepSeek-V3's rule. `load` is the token count per
-        expert over the whole optimizer step (summed over GPUs by the caller); by default this
-        layer's own count, all-reduced when running distributed.
+        An expert above `balance_band` times the mean load has its bias lowered by `bias_rate`, one
+        below the mean divided by `balance_band` has it raised, and the rest are left alone. With a
+        band of 1 this is b_k += rate * sign(mean load - load_k), DeepSeek-V3's rule. `load` is the
+        token count per expert over the whole optimizer step (summed over GPUs by the caller); by
+        default this layer's own count, all-reduced when running distributed.
 
         Args:
             load: tokens per expert for this step
@@ -262,7 +270,10 @@ class ExpertFFN(nn.Module):
             if dist.is_available() and dist.is_initialized():
                 dist.all_reduce(load)
         if load.sum() > 0:
-            self.ebias += self.bias_rate * torch.sign(load.mean() - load)
+            mean = load.mean()
+            over = load > self.balance_band * mean
+            under = load * self.balance_band < mean
+            self.ebias += self.bias_rate * (under.float() - over.float())
         if self.load_count is not None:
             self.load_count.zero_()
 

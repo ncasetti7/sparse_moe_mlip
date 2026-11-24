@@ -90,6 +90,7 @@ class ModelSection(_Strict):
     routing: Routing = Routing.ELEMENT
     element_groups: ElementGroups = ElementGroups.CHEMISTRY
     gate: Gate = Gate.SIGMOID
+    balance_band: float = Field(1.0, ge=1)
     num_elements: int = 100
     charge_spin: ChargeSpin = ChargeSpin.TOKENS
     block: BlockStyle = BlockStyle.LLAMA
