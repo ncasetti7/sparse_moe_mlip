@@ -330,6 +330,7 @@ class Trainer:
         self.progress = self._restore()
         if ctx.is_main:
             _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
+            _drop_rows_after(self.out / "expert_loads.csv", "step", self.progress.step)
             _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
         self.net: nn.Module = (
             DistributedDataParallel(self.model, device_ids=[ctx.local_rank])
@@ -343,6 +344,9 @@ class Trainer:
         self.bf16 = cfg.run.precision == Precision.BF16
         torch.set_float32_matmul_precision("high")
         self.grad_norms = torch.zeros(2, device=ctx.device)
+        self.expert_loads: Tensor | None = (
+            None  # tokens per (balanced layer, expert) since last log
+        )
         self.tb = SummaryWriter(self.out / "tensorboard") if ctx.is_main else None
         self.loss_avg: float | None = None
         self.steps_since_start = 0
@@ -452,8 +456,10 @@ class Trainer:
         self.progress.restarts = old.restarts + 1
         self.loss_avg, self.steps_since_start = None, 0
         self.steps_above = self.steps_diverged = self.steps_skipped = 0
+        self.expert_loads = None
         if self.ctx.is_main:
             _drop_rows_after(self.out / "steps.csv", "step", self.progress.step)
+            _drop_rows_after(self.out / "expert_loads.csv", "step", self.progress.step)
             _drop_rows_after(self.out / "metrics.csv", "epoch", self.progress.epoch)
         self._notify(
             f"restart at step {old.step}",
@@ -646,6 +652,35 @@ class Trainer:
             dist.all_reduce(loads)
         for m, load in zip(layers, loads, strict=True):
             m.update_bias(load)
+        self.expert_loads = loads if self.expert_loads is None else self.expert_loads + loads
+
+    def _log_expert_loads(self) -> None:
+        """Append each balanced layer's share of tokens per expert since the last log row.
+
+        One row per layer in expert_loads.csv (step, layer, e0..e{K-1}, max_over_mean,
+        min_over_mean); the two ratios also go to TensorBoard. Loads are summed over every GPU
+        and micro-batch, as the bias update sees them. Logging only: nothing feeds back.
+        """
+        loads, self.expert_loads = self.expert_loads, None
+        if loads is None or not self.ctx.is_main:
+            return
+        loads = loads.double().cpu()
+        share = loads / loads.sum(1, keepdim=True).clamp(min=1)
+        ratio = share * loads.shape[1]
+        path = self.out / "expert_loads.csv"
+        new = not path.exists()
+        step = self.progress.step
+        with path.open("a", newline="") as f:
+            writer = csv.writer(f)
+            if new:
+                experts = [f"e{k}" for k in range(loads.shape[1])]
+                writer.writerow(["step", "layer", *experts, "max_over_mean", "min_over_mean"])
+            for layer, (sh, r) in enumerate(zip(share.tolist(), ratio, strict=True)):
+                hi, lo = float(r.max()), float(r.min())
+                writer.writerow([step, layer, *(f"{x:.5f}" for x in sh), f"{hi:.4f}", f"{lo:.4f}"])
+                if self.tb is not None:
+                    self.tb.add_scalar(f"loads/max_over_mean_l{layer}", hi, step)
+                    self.tb.add_scalar(f"loads/min_over_mean_l{layer}", lo, step)
 
     def fit(self) -> Progress:
         """Train until the configured epochs or the walltime limit, whichever comes first.
@@ -690,6 +725,7 @@ class Trainer:
                 p.step_in_epoch += 1
                 if p.step % cfg.run.log_every == 0:
                     self._log_steps(window, window_steps)
+                    self._log_expert_loads()
                     window.zero_()
                     self.grad_norms.zero_()
                     window_steps = 0

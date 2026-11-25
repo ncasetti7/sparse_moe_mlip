@@ -716,3 +716,43 @@ def test_distributed_muon_matches_single_process(tmp_path: Path) -> None:
     for rank in range(2):
         for a, b in zip(torch.load(f"{out}.{rank}"), params, strict=True):
             assert torch.equal(a, b)
+
+
+def _loss_free(cfg: RunConfig, band: float = 1.0) -> RunConfig:
+    model = cfg.model.model_copy(update={"routing": Routing.LOSS_FREE, "balance_band": band})
+    return cfg.model_copy(update={"model": model})
+
+
+def test_expert_loads_logged_per_layer_and_sum_to_one(data: Path, tmp_path: Path) -> None:
+    """Loss-free runs write one row per layer per log step; expert shares sum to one."""
+    cfg = _loss_free(_config(data, tmp_path / "run", 1))
+    Trainer(cfg, CPU).fit()
+    with (tmp_path / "run" / "expert_loads.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    with (tmp_path / "run" / "steps.csv").open() as f:
+        steps = [row["step"] for row in csv.DictReader(f)]
+    assert [row["step"] for row in rows] == [s for s in steps for _ in range(cfg.model.layers)]
+    for row in rows:
+        shares = [float(row[f"e{k}"]) for k in range(cfg.model.experts)]
+        assert sum(shares) == approx(1, abs=1e-4)
+        assert float(row["max_over_mean"]) == approx(max(shares) * cfg.model.experts, abs=1e-3)
+
+
+def test_expert_load_logging_leaves_training_unchanged(
+    data: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Disabling the load log gives a bitwise-identical steps.csv: it is logging only."""
+    cfg = _loss_free(_config(data, tmp_path / "a", 1))
+    Trainer(cfg, CPU).fit()
+    monkeypatch.setattr(Trainer, "_log_expert_loads", lambda self: None)
+    Trainer(
+        cfg.model_copy(update={"run": cfg.run.model_copy(update={"out_dir": tmp_path / "b"})}), CPU
+    ).fit()
+    assert (tmp_path / "a" / "steps.csv").read_text() == (tmp_path / "b" / "steps.csv").read_text()
+    assert not (tmp_path / "b" / "expert_loads.csv").exists()
+
+
+def test_element_routing_writes_no_expert_loads(data: Path, tmp_path: Path) -> None:
+    """Element routing has no balanced layers, so no load log is written."""
+    Trainer(_config(data, tmp_path / "run", 1), CPU).fit()
+    assert not (tmp_path / "run" / "expert_loads.csv").exists()
