@@ -1,0 +1,17 @@
+# Dense model, first stage: warmup and cosine decay from random initialization.
+model:
+  ffn_mult: 32
+data:
+  train: ${SMM_DATA}/train
+  val:
+    val_20k: ${SMM_DATA}/val_20k
+  reference: ${SMM_DATA}/reference.json
+  micro_batch_size: 32
+optim:
+  lr: 3.125e-5
+  muon_lr: 1.25e-3
+  epochs: 100
+  warmup_fraction: 0.025
+  schedule: cosine
+run:
+  out_dir: ${SMM_RUNS}/dense_1.28b

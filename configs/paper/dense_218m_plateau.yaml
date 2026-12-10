@@ -1,0 +1,20 @@
+# Dense model, second stage: continue from the first stage's best checkpoint, halving the
+# learning rate on validation plateaus until six halvings no longer help. This is the model
+# reported in the paper.
+model:
+  ffn_mult: 4
+data:
+  train: ${SMM_DATA}/train
+  val:
+    val_20k: ${SMM_DATA}/val_20k
+  reference: ${SMM_DATA}/reference.json
+  micro_batch_size: 64
+optim:
+  lr: 4.8828125e-7
+  muon_lr: 1.953125e-5
+  warmup_fraction: 0.012
+  schedule: plateau
+  plateau_cuts: 6
+run:
+  out_dir: ${SMM_RUNS}/dense_218m_plateau
+  init_from: ${SMM_RUNS}/dense_218m/best.pt

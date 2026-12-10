@@ -1,0 +1,21 @@
+# MoE model fine-tuned from the 1.28B dense model after conversion with
+#   smm moefy configs/paper/dense_1.28b_plateau.yaml ${SMM_RUNS}/dense_1.28b_plateau/best.pt \
+#       configs/paper/moe_learned_k8.yaml ${SMM_RUNS}/moefy/learned_k8.pt
+model:
+  experts: 8
+  ffn_mult: 4
+  routing: loss_free
+data:
+  train: ${SMM_DATA}/train
+  val:
+    val_20k: ${SMM_DATA}/val_20k
+  reference: ${SMM_DATA}/reference.json
+optim:
+  lr: 3.90625e-6
+  muon_lr: 1.5625e-4
+  warmup_fraction: 0.01
+  schedule: plateau
+  plateau_cuts: 11
+run:
+  out_dir: ${SMM_RUNS}/moe_learned_k8
+  init_from: ${SMM_RUNS}/moefy/learned_k8.pt
